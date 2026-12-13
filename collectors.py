@@ -15,7 +15,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from db import utc_now_iso
+from db import parse_iso, utc_now_iso
 from pricing import compute_turn_cost_usd
 
 
@@ -174,6 +174,11 @@ def scan_local_transcripts(
     """Scan both Antigravity App and CLI transcript.jsonl files into normalized usage events."""
     events: list[dict[str, Any]] = []
     seen_files: set[str] = set()
+    since_epoch = 0.0
+    if since_ts:
+        dt = parse_iso(since_ts)
+        if dt:
+            since_epoch = dt.timestamp() - 3600.0
     for root_dir in _expand_brain_dirs(brain_dir):
         if not root_dir or not os.path.isdir(root_dir):
             continue
@@ -183,6 +188,12 @@ def scan_local_transcripts(
             if norm_f in seen_files:
                 continue
             seen_files.add(norm_f)
+            if since_epoch > 0:
+                try:
+                    if os.path.getmtime(fpath) < since_epoch:
+                        continue
+                except OSError:
+                    pass
             parts = Path(fpath).parts
             conv_id = parts[-4] if len(parts) >= 4 else Path(fpath).parent.name
             last_model: str | None = None
@@ -234,9 +245,16 @@ def scan_local_transcripts(
 
 
 REMOTE_TRANSCRIPT_SCANNER_PY = r"""
-import glob, json, os, sys
+import datetime, glob, json, os, sys
 raw = os.path.expanduser(sys.argv[1] if len(sys.argv) > 1 else "~/.gemini/antigravity/brain")
 since = sys.argv[2] if len(sys.argv) > 2 else ""
+since_epoch = 0.0
+if since:
+    try:
+        s = since[:-1] + "+00:00" if since.endswith("Z") else since
+        since_epoch = datetime.datetime.fromisoformat(s).timestamp() - 3600.0
+    except Exception:
+        since_epoch = 0.0
 roots = [raw]
 if raw.endswith("/antigravity/brain"):
     roots.append(raw[:-len("/antigravity/brain")] + "/antigravity-cli/brain")
@@ -253,6 +271,12 @@ for brain in roots:
         if fpath in seen:
             continue
         seen.add(fpath)
+        if since_epoch > 0:
+            try:
+                if os.path.getmtime(fpath) < since_epoch:
+                    continue
+            except OSError:
+                pass
         parts = fpath.replace("\\", "/").split("/")
         conv_id = parts[-4] if len(parts) >= 4 else "unknown"
         last_m = None
@@ -312,15 +336,19 @@ def _run_subprocess(cmd: list[str], timeout: int = 60) -> subprocess.CompletedPr
     exec_cmd = list(cmd)
     if exec_cmd and sys.platform == "win32" and exec_cmd[0].lower() in ("wsl", "wsl.exe"):
         exec_cmd[0] = _resolve_wsl_exe(exec_cmd[0])
-    return subprocess.run(
-        exec_cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        **_popen_kwargs(),
-    )
+    try:
+        return subprocess.run(
+            exec_cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            **_popen_kwargs(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        exe_label = Path(exec_cmd[0]).name if exec_cmd else "command"
+        raise TimeoutError(f"执行超时（{exe_label} >{timeout}s），请检查远端或 WSL 节点响应") from exc
 
 
 def _resolve_local_agy(agy_bin: str) -> str:
@@ -482,7 +510,7 @@ def fetch_account_transcripts(
     account: dict[str, Any],
     pricing_rules: dict[str, Any] | None = None,
     since_ts: str = "",
-    timeout: int = 45,
+    timeout: int = 75,
 ) -> list[dict[str, Any]]:
     """Collect token usage events from an account's Antigravity transcript.jsonl files."""
     transport = account.get("transport", "local_only")
@@ -500,9 +528,12 @@ def fetch_account_transcripts(
         qs = f"?since={urllib.parse.quote(since_ts)}" if since_ts else ""
         import urllib.parse
 
-        payload = _http_json_request(
-            f"{base_url}/transcripts{qs}", method="GET", token=token, timeout=timeout
-        )
+        try:
+            payload = _http_json_request(
+                f"{base_url}/transcripts{qs}", method="GET", token=token, timeout=timeout
+            )
+        except (TimeoutError, OSError, urllib.error.URLError, ValueError):
+            return []
         tuples = payload.get("events") or []
         return _hydrate_remote_tuples(tuples, pricing_rules)
 
@@ -514,7 +545,10 @@ def fetch_account_transcripts(
         f"{shlex.quote(brain_dir)} {shlex.quote(since_ts)}"
     )
     cmd = _build_remote_wrapper(transport, cfg, remote_cmd)
-    proc = _run_subprocess(cmd, timeout=timeout)
+    try:
+        proc = _run_subprocess(cmd, timeout=timeout)
+    except (TimeoutError, subprocess.TimeoutExpired, OSError):
+        return []
     if proc.returncode != 0:
         return []
     text = (proc.stdout or "").strip()
@@ -524,7 +558,10 @@ def fetch_account_transcripts(
     end = text.rfind("]")
     if start == -1 or end < start:
         return []
-    tuples = json.loads(text[start : end + 1])
+    try:
+        tuples = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return []
     return _hydrate_remote_tuples(tuples, pricing_rules)
 
 

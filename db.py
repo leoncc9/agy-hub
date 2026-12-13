@@ -840,6 +840,18 @@ class Database:
             )
             return conn.total_changes - before
 
+    def get_latest_usage_event_ts(self, account_id: str | None = None) -> str:
+        """Return the latest recorded usage_events timestamp (optionally scoped to one account)."""
+        with self._lock, self._connect() as conn:
+            if account_id:
+                row = conn.execute(
+                    "SELECT MAX(ts) AS max_ts FROM usage_events WHERE account_id = ?",
+                    (account_id,),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT MAX(ts) AS max_ts FROM usage_events").fetchone()
+        return str((row["max_ts"] if row else "") or "")
+
     def recompute_all_event_costs(self, pricing_rules: dict[str, Any]) -> int:
         """Recompute cost_usd for all stored usage events when pricing rules change."""
         from pricing import compute_turn_cost_usd

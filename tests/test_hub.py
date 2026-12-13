@@ -18,7 +18,15 @@ sys.path.insert(0, str(ROOT))
 
 from alerts import build_webhook_request, detect_webhook_type
 from analytics import compute_dashboard_analytics
-from collectors import _build_remote_wrapper, _popen_kwargs, _resolve_wsl_exe, parse_agy_usage_payload
+from collectors import (
+    _build_remote_wrapper,
+    _popen_kwargs,
+    _resolve_wsl_exe,
+    _run_subprocess,
+    fetch_account_transcripts,
+    parse_agy_usage_payload,
+    scan_local_transcripts,
+)
 from db import Database
 from pricing import compute_turn_cost_usd
 from scheduler import (
@@ -65,6 +73,60 @@ class TestPricingAndParser(unittest.TestCase):
             self.assertEqual(kw["startupinfo"].wShowWindow, 0)
             resolved = _resolve_wsl_exe("wsl.exe")
             self.assertTrue(resolved.lower().endswith("wsl.exe"))
+
+    def test_timeout_error_message_and_transcript_graceful_fallback(self) -> None:
+        with self.assertRaises(TimeoutError) as cm:
+            _run_subprocess([sys.executable, "-c", "import time; time.sleep(5)"], timeout=1)
+        msg = str(cm.exception)
+        self.assertIn("执行超时", msg)
+        self.assertNotIn("time.sleep", msg)
+
+        # Verify scan_local_transcripts respects since_ts cutoff
+        with tempfile.TemporaryDirectory() as td:
+            brain_root = Path(td) / "antigravity" / "brain"
+            log_dir = brain_root / "conv-1" / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True)
+            tfile = log_dir / "transcript.jsonl"
+            tfile.write_text(
+                json.dumps(
+                    {
+                        "created_at": "2026-12-10T00:00:00Z",
+                        "model": "gemini-4-neon",
+                        "input_tokens": 1000,
+                        "cache_read_tokens": 9000,
+                        "output_tokens": 200,
+                        "step_index": 1,
+                    }
+                )
+                + "\n"
+                + json.dumps(
+                    {
+                        "created_at": "2026-12-13T10:00:00Z",
+                        "model": "gemini-4-neon",
+                        "input_tokens": 2000,
+                        "cache_read_tokens": 18000,
+                        "output_tokens": 400,
+                        "step_index": 2,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            all_evs = scan_local_transcripts(str(brain_root), since_ts="")
+            inc_evs = scan_local_transcripts(str(brain_root), since_ts="2026-12-13T00:00:00Z")
+            self.assertEqual(len(all_evs), 2)
+            self.assertEqual(len(inc_evs), 1)
+            self.assertEqual(inc_evs[0]["ts"], "2026-12-13T10:00:00Z")
+
+        # Verify fetch_account_transcripts gracefully returns [] on timeout
+        empty = fetch_account_transcripts(
+            {
+                "transport": "ssh",
+                "transport_config": {"ssh_host": "192.0.2.1", "ssh_port": 22, "ssh_user": "root"},
+            },
+            timeout=1,
+        )
+        self.assertEqual(empty, [])
 
     def test_parse_real_agy_usage_envelope(self) -> None:
         sample = {

@@ -632,8 +632,19 @@ class HubScheduler:
 
             new_events = 0
             if include_transcripts:
-                events = fetch_account_transcripts(acc, pricing_rules=pricing_rules)
-                new_events = self.db.insert_usage_events(account_id, events)
+                since_ts = ""
+                latest_ev_ts = self.db.get_latest_usage_event_ts(account_id)
+                if latest_ev_ts:
+                    ev_dt = parse_iso(latest_ev_ts)
+                    if ev_dt:
+                        since_ts = (ev_dt - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                try:
+                    events = fetch_account_transcripts(
+                        acc, pricing_rules=pricing_rules, since_ts=since_ts
+                    )
+                    new_events = self.db.insert_usage_events(account_id, events)
+                except Exception:
+                    new_events = 0
 
             health = self.db.update_account_sync_status(account_id, "ok", "")
             self._handle_health_transition(account_id, health)
