@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Antigravity Pro Hub · 四号额度与智能签到看板</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand-area">
+        <div class="brand-logo" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 2L2 7l10 5 10-5-10-5z"/>
+            <path d="M2 17l10 5 10-5"/>
+            <path d="M2 12l10 5 10-5"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">Antigravity Pro Hub</div>
+          <div class="brand-sub" id="daemonStatusText">守护进程连接中...</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <label class="switch-pill" title="控制后台是否按 5h 重置周期自动补签">
+          <input type="checkbox" id="globalCheckinToggle" />
+          <span class="switch-track"></span>
+          <span class="switch-label">全局 5h 自动签到</span>
+        </label>
+        <button class="btn btn-secondary" id="syncAllBtn">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+            <path d="M3 3v5h5"/>
+            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/>
+            <path d="M16 16h5v5"/>
+          </svg>
+          同步全部
+        </button>
+        <button class="btn btn-primary" id="checkinDormantBtn" title="对所有已启用且未进入 5h 周期的账号立刻补签">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
+          </svg>
+          一键补签
+        </button>
+        <button class="btn btn-ghost" id="openSettingsBtn" title="调度与定价设置">设置</button>
+      </div>
+    </header>
+
+    <!-- Filter Strip -->
+    <section class="filter-bar">
+      <div class="filter-group">
+        <span class="filter-label">统计范围</span>
+        <div class="chip-row" id="scopeChips"></div>
+      </div>
+      <div class="filter-group">
+        <span class="filter-label">模型池</span>
+        <div class="chip-row" id="poolChips">
+          <button class="chip active" data-pool="gemini">Gemini 池</button>
+          <button class="chip" data-pool="3p">3P (Claude/GPT)</button>
+        </div>
+        <span class="filter-label" style="margin-left:6px">时间窗口</span>
+        <div class="chip-row" id="rangeChips">
+          <button class="chip" data-range="current_5h">当前 5h</button>
+          <button class="chip" data-range="current_cycle">当前周</button>
+          <button class="chip" data-range="24h">24h</button>
+          <button class="chip active" data-range="7d">7 天</button>
+          <button class="chip" data-range="30d">30 天</button>
+          <button class="chip" data-range="all">全部</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- HERO PANEL: Exact Figure 1 Layout -->
+    <section class="panel hero-panel" id="heroAnalyticsPanel">
+      <div class="kpi-grid">
+        <!-- KPI 1 -->
+        <div class="kpi-card">
+          <div class="kpi-head">
+            <svg class="kpi-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M12 14l4-4"/>
+              <path d="M3.34 19a10 10 0 1 1 17.32 0"/>
+            </svg>
+            <span>单号 100% 周池等效价值</span>
+          </div>
+          <div class="kpi-value" id="kpiWeeklyVal">--</div>
+          <div class="kpi-sub">
+            <span class="badge badge-muted" id="kpiConfidence">待采集</span>
+            <span class="kpi-hint" id="kpiCalibHint"></span>
+          </div>
+        </div>
+
+        <!-- KPI 2 -->
+        <div class="kpi-card">
+          <div class="kpi-head">
+            <svg class="kpi-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z"/>
+            </svg>
+            <span>单号 100% 5h 池等效价值</span>
+          </div>
+          <div class="kpi-value" id="kpiH5Val">--</div>
+          <div class="kpi-sub muted" id="kpiRatioSub">5h / 周扣减比: --</div>
+        </div>
+
+        <!-- KPI 3 -->
+        <div class="kpi-card">
+          <div class="kpi-head">
+            <svg class="kpi-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <rect x="4" y="4" width="16" height="16" rx="2"/>
+              <rect x="9" y="9" width="6" height="6"/>
+              <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/>
+            </svg>
+            <span>窗口等效消耗与扣减</span>
+          </div>
+          <div class="kpi-value" id="kpiWindowCost">$0.00</div>
+          <div class="kpi-sub muted" id="kpiWindowSub">周 -0.0% · 5h -0.0% · 0 轮</div>
+        </div>
+
+        <!-- KPI 4 -->
+        <div class="kpi-card">
+          <div class="kpi-head">
+            <svg class="kpi-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+              <path d="M9 12l2 2 4-4"/>
+            </svg>
+            <span>缓存命中率与计费结构</span>
+          </div>
+          <div class="kpi-value" id="kpiCacheHit">--</div>
+          <div class="kpi-sub muted" id="kpiStructureSub">待采集</div>
+        </div>
+      </div>
+
+      <!-- Capacity Table Header -->
+      <div class="capacity-header">
+        <div class="capacity-title">等效模型 Token 容量估算</div>
+        <div class="capacity-right">
+          <span class="capacity-note" id="capacityMixNote">按时序官网定价与本机 3 天均线缓存折算</span>
+          <div class="mini-toggle" id="mixBasisToggle">
+            <button class="mini-tab active" data-mix="baseline" title="按本机开发号近 3 天平均缓存结构折算（自动排除 QQ 机器人），样本不足时自动回退 14 天">本机3天均线</button>
+            <button class="mini-tab" data-mix="window" title="按当前选中窗口的瞬时缓存命中率折算">当前窗口</button>
+          </div>
+          <div class="mini-toggle" id="remainingBasisToggle">
+            <button class="mini-tab active" data-basis="weekly">周池剩余</button>
+            <button class="mini-tab" data-basis="5h">5h 池剩余</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Capacity Table -->
+      <div class="table-wrap">
+        <table class="capacity-table">
+          <thead>
+            <tr>
+              <th class="col-left">模型</th>
+              <th class="col-right">加权单价 $/1M</th>
+              <th class="col-right">单号 100% 周容量</th>
+              <th class="col-right">单号 100% 5h 容量</th>
+              <th class="col-right" id="remainingColHeader">当前范围预计剩余</th>
+            </tr>
+          </thead>
+          <tbody id="capacityTableBody">
+            <tr><td colspan="5" class="empty-cell">加载数据中...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SECTION 1: LOCAL HOST CURRENTLY ACTIVE ACCOUNT -->
+    <section class="section-block" id="localHostSection">
+      <div class="section-head">
+        <div class="section-title-group">
+          <h2 class="section-title">本机当前使用</h2>
+          <span class="summary-pill" id="localMatchPill">检测中...</span>
+        </div>
+        <div class="local-head-controls">
+          <label class="inline-select-wrap" title="手动确认或切换本机当前登录对应账号池中的哪个槽位">
+            <span class="filter-label">归属池槽位</span>
+            <select id="localBindSelect" class="inline-select"></select>
+          </label>
+          <button class="btn btn-secondary btn-sm" id="localSyncBtn">同步本机</button>
+          <button class="btn btn-primary btn-sm" id="localCheckinBtn">本机立即签到</button>
+        </div>
+      </div>
+
+      <div class="panel local-host-panel" id="localHostCard">
+        <div class="empty-cell">正在读取本机 Antigravity 状态...</div>
+      </div>
+    </section>
+
+    <!-- SECTION 2: PRO ACCOUNT POOL -->
+    <section class="section-block" id="accountPoolSection">
+      <div class="section-head">
+        <div class="section-title-group">
+          <h2 class="section-title">Pro 账号池</h2>
+          <div class="summary-pills" id="fleetSummaryPills"></div>
+        </div>
+        <button class="btn btn-secondary btn-sm" id="addAccountBtn">+ 添加池账号</button>
+      </div>
+      <div class="pool-insight-bar" id="poolInsightBar"></div>
+      <div class="accounts-grid" id="accountsGrid"></div>
+    </section>
+
+    <!-- BOTTOM OPERATIONAL ROW: Check-in Logs + Daily Spend & Billing Mix -->
+    <section class="ops-grid">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">5h 智能签到流水</div>
+            <div class="panel-sub">额度满血或周期到期未激活时自动用 gemini-4-hydrogen-low 触发</div>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="refreshLogsBtn">刷新</button>
+        </div>
+        <div class="table-wrap logs-wrap">
+          <table class="logs-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>账号</th>
+                <th>方式</th>
+                <th>模型 / 消耗</th>
+                <th>状态与新重置时间</th>
+              </tr>
+            </thead>
+            <tbody id="checkinLogsBody">
+              <tr><td colspan="5" class="empty-cell">暂无签到记录</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">每日等效消耗与 Token 计费结构</div>
+            <div class="panel-sub" id="mixDetailSub">实测缓存读取 / 新鲜输入 / 输出思考占比</div>
+          </div>
+        </div>
+
+        <!-- Stacked Billing Mix Bar -->
+        <div class="mix-bar-block">
+          <div class="mix-bar" id="billingMixBar"></div>
+          <div class="mix-legend" id="billingMixLegend"></div>
+        </div>
+
+        <!-- Daily Spend SVG Bar Chart -->
+        <div class="chart-container" id="dailySpendChart"></div>
+
+        <!-- Model Share Breakdown -->
+        <div class="model-breakdown" id="modelBreakdown"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- ACCOUNT CONFIG MODAL -->
+  <div class="modal-backdrop hidden" id="accountModalBackdrop">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="accountModalTitle">配置 Pro 账号节点</h3>
+        <button class="icon-btn" id="closeAccountModal" aria-label="关闭">&times;</button>
+      </div>
+      <form id="accountForm" class="modal-body">
+        <input type="hidden" id="accId" />
+        <div class="form-row two-col">
+          <label class="field">
+            <span>账号名称</span>
+            <input type="text" id="accName" required placeholder="例如: Pro #2 (WSL)" />
+          </label>
+          <label class="field">
+            <span>备注 / 邮箱 (可选)</span>
+            <input type="text" id="accEmail" placeholder="pro2@gmail.com" />
+          </label>
+        </div>
+
+        <div class="form-row two-col">
+          <label class="field">
+            <span>后台节点方式（切走本机后仍可自动签到）</span>
+            <select id="accTransport">
+              <option value="local_only">仅本机切换（无独立后台节点，切到本机时更新）</option>
+              <option value="instabox">InstaBox (ib exec 远程工作机)</option>
+              <option value="wsl">WSL 多用户隔离（推荐单机 24/7 自动签到）</option>
+              <option value="ssh">SSH 远程 VPS / Linux 主机</option>
+              <option value="docker">Docker 容器隔离</option>
+              <option value="http_pull">HTTP Pull（连接远端 node_agent --serve）</option>
+              <option value="http_push">HTTP Push（远端 node_agent --push 主动上报）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>签到模型 (Gemini 池)</span>
+            <select id="accCheckinModel">
+              <option value="gemini-4-hydrogen-low">gemini-4-hydrogen-low (最省额度推荐)</option>
+              <option value="gemini-4-hydrogen-medium">gemini-4-hydrogen-medium</option>
+              <option value="gemini-4-neon-low">gemini-4-neon-low</option>
+            </select>
+          </label>
+        </div>
+
+        <!-- Dynamic Transport Config Fields -->
+        <div id="transportFieldsBox" class="transport-box"></div>
+
+        <div class="form-row checks-row">
+          <label class="check-item">
+            <input type="checkbox" id="accEnabled" checked />
+            <span>启用此节点（纳入同步与统计）</span>
+          </label>
+          <label class="check-item">
+            <input type="checkbox" id="accCheckinEnabled" checked />
+            <span>启用 5h 自动补签 (Gemini 池)</span>
+          </label>
+          <label class="check-item">
+            <input type="checkbox" id="accCheckin3pEnabled" />
+            <span>同时补签 Claude/GPT 3P 池</span>
+          </label>
+        </div>
+
+        <div class="test-result hidden" id="testConnResult"></div>
+
+        <div class="modal-foot">
+          <button type="button" class="btn btn-danger-ghost hidden" id="deleteAccountBtn">删除节点</button>
+          <div class="foot-right">
+            <button type="button" class="btn btn-secondary" id="testConnBtn">测试连接</button>
+            <button type="submit" class="btn btn-primary">保存配置</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- SETTINGS & PRICING MODAL -->
+  <div class="modal-backdrop hidden" id="settingsModalBackdrop">
+    <div class="modal modal-wide">
+      <div class="modal-head">
+        <h3>调度策略、远端 Token 与时序定价设置</h3>
+        <button class="icon-btn" id="closeSettingsModal" aria-label="关闭">&times;</button>
+      </div>
+      <form id="settingsForm" class="modal-body">
+        <div class="settings-section-title">1. 智能 5h 签到、错峰与防风控抖动</div>
+        <div class="form-row three-col">
+          <label class="field">
+            <span>巡检间隔 (秒)</span>
+            <input type="number" id="setPollInterval" min="30" max="3600" />
+          </label>
+          <label class="field">
+            <span>随机抖动下限 (秒)</span>
+            <input type="number" id="setJitterMin" min="0" max="1800" />
+          </label>
+          <label class="field">
+            <span>随机抖动上限 (秒)</span>
+            <input type="number" id="setJitterMax" min="0" max="3600" />
+          </label>
+        </div>
+        <div class="form-row three-col">
+          <label class="field">
+            <span>低周池停签保护 (%)</span>
+            <input type="number" id="setMinWeeklyPct" min="0" max="50" step="0.5" />
+          </label>
+          <label class="field">
+            <span>错峰最小间距 (分钟)</span>
+            <input type="number" id="setStaggerGap" min="10" max="120" />
+          </label>
+          <label class="field">
+            <span>防抖冷却 (秒)</span>
+            <input type="number" id="setCooldown" min="60" max="14400" />
+          </label>
+        </div>
+        <div class="form-row checks-row">
+          <label class="check-item">
+            <input type="checkbox" id="setStaggerEnabled" />
+            <span>开启多号自动错峰签到（自动把 4 个号 5h 重置点错开，避免同秒齐发与全员同撞墙）</span>
+          </label>
+        </div>
+        <label class="field">
+          <span>随机极短签到 Prompt 池（每行一条，每次自动随机挑选）</span>
+          <textarea id="setPromptPool" rows="3" spellcheck="false"></textarea>
+        </label>
+
+        <div class="settings-section-title">2. 夜间静音时段 (Quiet Hours)</div>
+        <div class="form-row three-col" style="align-items:end">
+          <label class="check-item" style="padding-bottom:8px">
+            <input type="checkbox" id="setQuietEnabled" />
+            <span>启用静音时段暂停自动签到</span>
+          </label>
+          <label class="field">
+            <span>开始时间 (本地)</span>
+            <input type="time" id="setQuietStart" />
+          </label>
+          <label class="field">
+            <span>结束时间 (本地)</span>
+            <input type="time" id="setQuietEnd" />
+          </label>
+        </div>
+
+        <div class="settings-section-title">3. 异常告警 &amp; Webhook 推送（飞书 / 钉钉 / 企微 / TG / Server酱）</div>
+        <div class="form-row three-col">
+          <label class="field">
+            <span>连续失败告警阈值 (次)</span>
+            <input type="number" id="setAlertThreshold" min="1" max="20" />
+          </label>
+          <label class="field">
+            <span>Webhook 类型</span>
+            <select id="setWebhookType">
+              <option value="auto">自动按 URL 识别</option>
+              <option value="feishu">飞书 / Lark</option>
+              <option value="dingtalk">钉钉机器人</option>
+              <option value="wecom">企业微信机器人</option>
+              <option value="telegram">Telegram Bot</option>
+              <option value="serverchan">Server酱</option>
+              <option value="generic">通用 JSON</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Telegram Chat ID (可选)</span>
+            <input type="text" id="setTgChatId" placeholder="仅 TG 需要" />
+          </label>
+        </div>
+        <div class="field">
+          <span>Webhook URL（留空则仅使用桌面托盘系统通知）</span>
+          <div class="copy-input">
+            <input type="url" id="setWebhookUrl" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+            <button type="button" class="btn btn-secondary btn-sm" id="testWebhookBtn">测试告警</button>
+          </div>
+        </div>
+
+        <div class="settings-section-title">4. 桌面常驻、官方邮箱上报与数据备份</div>
+        <div class="form-row two-col">
+          <label class="field">
+            <span>HTTP Push Agent Token</span>
+            <div class="copy-input">
+              <input type="text" id="setHubToken" readonly />
+              <button type="button" class="btn btn-secondary btn-sm" id="copyHubTokenBtn">复制</button>
+            </div>
+          </label>
+          <div class="field">
+            <span>实用工具</span>
+            <div class="tools-inline">
+              <button type="button" class="btn btn-secondary btn-sm" id="installStatuslineBtn">启用 agy 邮箱自动上报</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="exportBackupBtn">导出 JSON 备份</button>
+            </div>
+          </div>
+        </div>
+        <div class="form-row checks-row">
+          <label class="check-item">
+            <input type="checkbox" id="setAutostart" />
+            <span>Windows 开机自动启动（静默最小化到系统托盘持续 5h 自动签到）</span>
+          </label>
+        </div>
+
+        <div class="settings-section-title">5. 时序官网定价表 (JSON，保存后自动重算历史等效费用)</div>
+        <label class="field">
+          <textarea id="setPricingJson" rows="8" spellcheck="false"></textarea>
+        </label>
+        <div class="modal-foot">
+          <span class="muted-note">全部数据保存在本地 SQLite，不上传任何隐私内容</span>
+          <div class="foot-right">
+            <button type="button" class="btn btn-secondary" id="cancelSettingsBtn">取消</button>
+            <button type="submit" class="btn btn-primary">保存设置</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-stack" id="toastStack"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

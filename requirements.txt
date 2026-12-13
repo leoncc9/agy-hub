@@ -1,0 +1,9 @@
+# Core Web Server & Analytics (`server.py`, `node_agent.py`) have ZERO third-party dependencies
+# and run directly on Python 3.10+ standard library.
+#
+# Optional dependencies below are only needed for the native Windows Desktop App (`desktop_app.py`)
+# and PyInstaller packaging (`scripts/build_desktop_exe.ps1`):
+pywebview>=5.0
+pystray>=0.19
+pillow>=10.0
+pyinstaller>=6.0

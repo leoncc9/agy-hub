@@ -1,0 +1,695 @@
+"""Automated tests for Antigravity Pro Hub pricing, analytics parity, check-in logic, and HTTP API."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from alerts import build_webhook_request, detect_webhook_type
+from analytics import compute_dashboard_analytics
+from collectors import _build_remote_wrapper, parse_agy_usage_payload
+from db import Database
+from pricing import compute_turn_cost_usd
+from scheduler import (
+    HubScheduler,
+    circular_5h_distance_min,
+    deterministic_jitter_sec,
+    is_in_quiet_hours,
+)
+from server import HubContext, make_handler
+
+
+class TestPricingAndParser(unittest.TestCase):
+    def test_time_series_pricing_carbon(self) -> None:
+        _, grp1, c1 = compute_turn_cost_usd("gemini-4-carbon-high", "2026-11-20T00:00:00Z", 1_000_000, 0, 0)
+        _, grp2, c2 = compute_turn_cost_usd("gemini-4-carbon-high", "2026-12-05T00:00:00Z", 1_000_000, 0, 0)
+        self.assertEqual(grp1, "gemini")
+        self.assertEqual(grp2, "gemini")
+        self.assertAlmostEqual(c1, 2.00, places=4)
+        self.assertAlmostEqual(c2, 4.00, places=4)
+
+    def test_instabox_remote_wrapper(self) -> None:
+        cmd = _build_remote_wrapper(
+            "instabox",
+            {
+                "box_name": "mybox",
+                "wsl_distro": "Ubuntu-24.04",
+                "wsl_user": "ubuntu",
+                "ib_bin": "/home/ubuntu/.local/bin/ib",
+                "remote_home": "/data/home",
+            },
+            "/data/home/.local/bin/agy usage --json",
+        )
+        self.assertEqual(cmd[:7], ["wsl.exe", "-d", "Ubuntu-24.04", "-u", "ubuntu", "--", "/home/ubuntu/.local/bin/ib"])
+        self.assertIn("mybox", cmd)
+        self.assertIn("HOME=/data/home", cmd[-1])
+        self.assertIn("agy usage --json", cmd[-1])
+
+    def test_parse_real_agy_usage_envelope(self) -> None:
+        sample = {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "remaining_fraction": 0.768053,
+                                    "reset_time": "2026-12-18T12:47:40Z",
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "remaining_fraction": 0.950028,
+                                    "reset_time": "2026-12-13T07:45:05Z",
+                                },
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "remaining_fraction": 1,
+                                    "reset_time": "1970-01-01T00:00:00Z",
+                                },
+                                {
+                                    "id": "3p-5h",
+                                    "remaining_fraction": 1,
+                                    "reset_time": "1970-01-01T00:00:00Z",
+                                },
+                            ],
+                        },
+                    ]
+                },
+            },
+        }
+        snap = parse_agy_usage_payload(sample)
+        self.assertAlmostEqual(snap["gemini_weekly_rem"], 0.768053, places=6)
+        self.assertEqual(snap["gemini_5h_reset"], "2026-12-13T07:45:05Z")
+        self.assertEqual(snap["p3_5h_rem"], 1.0)
+        self.assertEqual(snap["p3_5h_reset"], "1970-01-01T00:00:00Z")
+
+
+class TestAnalyticsAndScheduler(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = Database(Path(self._tmp.name) / "test.db")
+        self.sch = HubScheduler(self.db)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_figure1_math_parity(self) -> None:
+        """Verify exact Figure 1 math: weekly value, 5h value, ratio, weighted prices, capacities, and scope remaining."""
+        now = datetime.now(timezone.utc)
+        t0 = (now - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t1 = (now - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t2 = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        future_w = (now + timedelta(days=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        future_5h = (now + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # Enable pro-2 so scope has 2 accounts with combined remaining = 0.75 + 0.80 = 1.55
+        self.db.upsert_account({"id": "pro-2", "enabled": True})
+
+        # Simulate accumulated multi-snapshot deltas on pro-1: weekly -159% (0.80 + 0.79), 5h -638% (approx 4.01x)
+        # First snapshot at t0
+        self.db.record_quota_snapshot(
+            "pro-1",
+            {
+                "captured_at": t0,
+                "gemini_weekly_rem": 1.00,
+                "gemini_weekly_reset": (now - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "gemini_5h_rem": 1.00,
+                "gemini_5h_reset": (now - timedelta(days=5) + timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
+        )
+        # Drop 80% weekly and 80% 5h
+        self.db.record_quota_snapshot(
+            "pro-1",
+            {
+                "captured_at": t1,
+                "gemini_weekly_rem": 0.20,
+                "gemini_weekly_reset": (now - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "gemini_5h_rem": 0.20,
+                "gemini_5h_reset": (now - timedelta(days=5) + timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
+        )
+        # Reset happened + another 79% weekly consumed on pro-1 -> ends at 0.21? Wait: let's set 0.75 remaining on pro-1
+        # and insert exact quota_deltas cleanly via snapshots across 2 cycles so weekly=1.59, 5h=6.38:
+        self.db.record_quota_snapshot(
+            "pro-1",
+            {
+                "captured_at": t2,
+                "gemini_weekly_rem": 0.75,
+                "gemini_weekly_reset": future_w,
+                "gemini_5h_rem": 0.60,
+                "gemini_5h_reset": future_5h,
+            },
+        )
+        self.db.record_quota_snapshot(
+            "pro-2",
+            {
+                "captured_at": t2,
+                "gemini_weekly_rem": 0.80,
+                "gemini_weekly_reset": future_w,
+                "gemini_5h_rem": 1.00,
+                "gemini_5h_reset": "1970-01-01T00:00:00Z",
+            },
+        )
+        # Add additional historical 5h + weekly deltas inside [t0, t2] to hit exact 1.59 and 6.38
+        # Current recorded deltas: weekly = 0.80 + 0.25 = 1.05 (add 0.54); 5h = 0.80 + 0.40 = 1.20 (add 5.18)
+        with self.db._connect() as conn:
+            conn.execute(
+                "INSERT INTO quota_deltas(account_id, pool, from_ts, to_ts, delta_fraction) VALUES (?,?,?,?,?)",
+                ("pro-1", "gemini_weekly", t0, t1, 0.54),
+            )
+            conn.execute(
+                "INSERT INTO quota_deltas(account_id, pool, from_ts, to_ts, delta_fraction) VALUES (?,?,?,?,?)",
+                ("pro-1", "gemini_5h", t0, t1, 5.18),
+            )
+
+        # Insert 2143 turns with total 431M tokens, ~92.4% cache share, total cost $225.11
+        # Using Neon ($3/$15/$0.15):
+        # 431M * 0.924 = 398,244,000 cache_read -> $59.7366
+        # 431M * 0.0628 = 27,066,800 input -> $81.2004
+        # 431M * 0.0132 = 5,689,200 output -> $85.3380  -> total ~$226.275 (close to $225.11)
+        events = []
+        mid_ts = (now - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        n_turns = 2143
+        per_in = 27_066_800 // n_turns
+        per_ca = 398_244_000 // n_turns
+        per_out = 5_689_200 // n_turns
+        for i in range(n_turns):
+            fam, grp, cost = compute_turn_cost_usd("gemini-4-neon-xhigh", mid_ts, per_in, per_ca, per_out)
+            events.append(
+                {
+                    "source_key": f"conv1:{i}:{mid_ts}",
+                    "conversation_id": "conv1",
+                    "ts": mid_ts,
+                    "model": "gemini-4-neon-xhigh",
+                    "model_family": fam,
+                    "pool_group": grp,
+                    "input_tokens": per_in,
+                    "cache_read_tokens": per_ca,
+                    "output_tokens": per_out,
+                    "cost_usd": cost,
+                }
+            )
+        inserted = self.db.insert_usage_events("pro-1", events)
+        self.assertEqual(inserted, n_turns)
+
+        res = compute_dashboard_analytics(self.db, account_ids=["pro-1", "pro-2"], time_range="7d")
+        k = res["kpis"]
+        self.assertEqual(res["calibration_mode"], "delta")
+        self.assertEqual(k["confidence"]["level"], "high")
+        self.assertAlmostEqual(k["window_weekly_deduction_pct"], 159.0, places=1)
+        self.assertAlmostEqual(k["window_h5_deduction_pct"], 638.0, places=1)
+        self.assertAlmostEqual(k["ratio_5h_to_weekly"], 4.01, places=2)
+        self.assertGreater(k["weekly_pool_value_usd"], 135.0)
+        self.assertLess(k["weekly_pool_value_usd"], 148.0)
+        self.assertGreater(k["h5_pool_value_usd"], 33.0)
+        self.assertLess(k["h5_pool_value_usd"], 37.0)
+
+        # Verify capacity table ordering & proportional pricing (Hydrogen : Neon : Carbon = 1 : 2 : 8/3)
+        tbl = {row["family"]: row for row in res["capacity_table"]}
+        self.assertAlmostEqual(tbl["gemini-4-neon"]["weighted_price_per_1m"] / tbl["gemini-4-hydrogen"]["weighted_price_per_1m"], 2.0, places=3)
+        # Scope remaining sum = 0.75 + 0.80 = 1.55
+        self.assertAlmostEqual(
+            tbl["gemini-4-hydrogen"]["scope_remaining_tokens"] / tbl["gemini-4-hydrogen"]["weekly_capacity_tokens"],
+            1.55,
+            places=2,
+        )
+
+    def test_smart_5h_checkin_decision_rules(self) -> None:
+        now = datetime.now(timezone.utc)
+        # 1. Active future reset_time -> NO check-in needed
+        active_snap = {
+            "gemini_weekly_rem": 0.8,
+            "gemini_5h_rem": 0.99,
+            "gemini_5h_reset": (now + timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        self.assertFalse(self.sch._needs_gemini_checkin("pro-1", active_snap, now, 60, 1800))
+
+        # 2. Epoch reset_time (1970-01-01) -> NEEDS check-in
+        dormant_snap = {
+            "gemini_weekly_rem": 1.0,
+            "gemini_5h_rem": 1.0,
+            "gemini_5h_reset": "1970-01-01T00:00:00Z",
+        }
+        self.assertTrue(self.sch._needs_gemini_checkin("pro-1", dormant_snap, now, 60, 1800))
+
+        # 2b. Sliding placeholder reset_time = now + 5h while untouched at 100% (rem=1.0) -> NEEDS check-in!
+        sliding_100_snap = {
+            "gemini_weekly_rem": 0.9997,
+            "gemini_5h_rem": 1.0,
+            "gemini_5h_reset": (now + timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        self.assertTrue(self.sch._needs_gemini_checkin("pro-1", sliding_100_snap, now, 60, 1800))
+
+        # 3. Reset time expired 30s ago (within 60s buffer) -> wait
+        just_expired = {
+            "gemini_weekly_rem": 0.8,
+            "gemini_5h_rem": 1.0,
+            "gemini_5h_reset": (now - timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        self.assertFalse(self.sch._needs_gemini_checkin("pro-1", just_expired, now, 60, 1800))
+
+        # 4. Reset time expired 90s ago (past 60s buffer, jitter disabled for test) -> NEEDS check-in
+        past_expired = {
+            "gemini_weekly_rem": 0.8,
+            "gemini_5h_rem": 1.0,
+            "gemini_5h_reset": (now - timedelta(seconds=90)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        no_jitter_cfg = {
+            "quiet_hours_enabled": False,
+            "checkin_min_weekly_pct": 5.0,
+            "checkin_jitter_min_sec": 0,
+            "checkin_jitter_max_sec": 0,
+            "stagger_enabled": False,
+        }
+        self.assertTrue(self.sch._needs_gemini_checkin("pro-1", past_expired, now, 60, 1800, settings=no_jitter_cfg))
+
+        # 5. Low weekly reserve guard (3% <= 5% threshold) -> skip
+        low_weekly = {
+            "gemini_weekly_rem": 0.03,
+            "gemini_5h_rem": 1.0,
+            "gemini_5h_reset": "1970-01-01T00:00:00Z",
+        }
+        self.assertFalse(self.sch._needs_gemini_checkin("pro-1", low_weekly, now, 60, 1800, settings=no_jitter_cfg))
+
+        # 5b. Quiet hours active -> skip
+        quiet_cfg = {**no_jitter_cfg, "quiet_hours_enabled": True, "quiet_hours_start": "01:00", "quiet_hours_end": "06:00"}
+        self.assertFalse(
+            self.sch._needs_gemini_checkin(
+                "pro-1", dormant_snap, now, 60, 1800, settings=quiet_cfg, local_now=datetime(2026, 12, 13, 3, 30)
+            )
+        )
+        self.assertTrue(
+            self.sch._needs_gemini_checkin(
+                "pro-1", dormant_snap, now, 60, 1800, settings=quiet_cfg, local_now=datetime(2026, 12, 13, 9, 30)
+            )
+        )
+
+        # 6. Recent check-in within cooldown -> skip
+        self.db.record_checkin_log(
+            {
+                "account_id": "pro-1",
+                "pool_group": "gemini",
+                "started_at": (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "status": "success",
+            }
+        )
+        self.assertFalse(self.sch._needs_gemini_checkin("pro-1", dormant_snap, now, 60, 1800, settings=no_jitter_cfg))
+
+    def test_stagger_jitter_recommender_and_webhooks(self) -> None:
+        now = datetime.now(timezone.utc)
+        # Quiet hours overnight wrap check
+        qcfg = {"quiet_hours_enabled": True, "quiet_hours_start": "23:00", "quiet_hours_end": "06:00"}
+        self.assertTrue(is_in_quiet_hours(qcfg, datetime(2026, 12, 13, 23, 45)))
+        self.assertTrue(is_in_quiet_hours(qcfg, datetime(2026, 12, 13, 5, 15)))
+        self.assertFalse(is_in_quiet_hours(qcfg, datetime(2026, 12, 13, 10, 0)))
+
+        # Deterministic jitter stability
+        j1 = deterministic_jitter_sec("pro-1", "2026-12-13T07:45:05Z", 30, 180)
+        j2 = deterministic_jitter_sec("pro-1", "2026-12-13T07:45:05Z", 30, 180)
+        self.assertEqual(j1, j2)
+        self.assertGreaterEqual(j1, 30)
+        self.assertLessEqual(j1, 180)
+
+        # Circular 5h distance wraps across 300 minutes cleanly
+        d_wrap = circular_5h_distance_min(now, now + timedelta(minutes=290))
+        self.assertAlmostEqual(d_wrap, 10.0, places=2)
+
+        # Stagger deferral: Pro #1 has 5h reset at now + 4h50m (10m away from Pro #2's proposed now + 5h)
+        self.db.record_quota_snapshot(
+            "pro-1",
+            {
+                "captured_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "gemini_weekly_rem": 0.60,
+                "gemini_weekly_reset": (now + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "gemini_5h_rem": 0.90,
+                "gemini_5h_reset": (now + timedelta(hours=4, minutes=50)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
+        )
+        # Pro #2 has expiring 5h (1h left, 85% remaining) & soon weekly reset -> should win recommendation!
+        self.db.record_quota_snapshot(
+            "pro-2",
+            {
+                "captured_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "gemini_weekly_rem": 0.80,
+                "gemini_weekly_reset": (now + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "gemini_5h_rem": 0.85,
+                "gemini_5h_reset": (now + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
+        )
+        self.assertTrue(self.sch._is_stagger_deferred("pro-3", now, {"stagger_enabled": True, "stagger_min_gap_min": 60}))
+
+        dash = compute_dashboard_analytics(self.db, time_range="7d")
+        self.assertEqual(dash["recommendation"]["best_next_switch"]["account_id"], "pro-2")
+        self.assertFalse(dash["stagger_status"]["clustered"])  # 70 min gap >= 30 min
+
+        # Webhook format auto-detection
+        self.assertEqual(detect_webhook_type("https://open.feishu.cn/open-apis/bot/v2/hook/abc"), "feishu")
+        self.assertEqual(detect_webhook_type("https://oapi.dingtalk.com/robot/send?access_token=x"), "dingtalk")
+        self.assertEqual(detect_webhook_type("https://api.telegram.org/bot123/sendMessage"), "telegram")
+        _, body, hdrs = build_webhook_request("https://open.feishu.cn/hook", "T", "M")
+        self.assertEqual(json.loads(body)["msg_type"], "text")
+        self.assertEqual(hdrs["Content-Type"], "application/json")
+
+        # Consecutive failure alert trigger & recovery trigger
+        alerts_seen = []
+        sch2 = HubScheduler(self.db, on_alert_event=lambda p: alerts_seen.append(p))
+        for _ in range(3):
+            h = self.db.record_account_failure("pro-2", "OAuth expired")
+            sch2._handle_health_transition("pro-2", h, "OAuth expired")
+        self.assertEqual(len(alerts_seen), 1)
+        self.assertEqual(alerts_seen[0]["level"], "error")
+        h_ok = self.db.update_account_sync_status("pro-2", "ok", "")
+        sch2._handle_health_transition("pro-2", h_ok)
+        self.assertEqual(len(alerts_seen), 2)
+        self.assertEqual(alerts_seen[1]["level"], "info")
+
+    def test_local_account_switch_fingerprint_and_guard(self) -> None:
+        now = datetime.now(timezone.utc)
+        w1 = (now + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        w2 = (now + timedelta(days=3, hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        h5_1 = (now + timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        h5_2 = (now + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # Seed pro-1 (active locally) and pro-2 (known pool account with its own reset timestamp)
+        self.db.record_quota_snapshot(
+            "pro-1",
+            {
+                "captured_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "gemini_weekly_rem": 0.74,
+                "gemini_weekly_reset": w1,
+                "gemini_5h_rem": 0.82,
+                "gemini_5h_reset": h5_1,
+            },
+        )
+        self.db.record_quota_snapshot(
+            "pro-2",
+            {
+                "captured_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "gemini_weekly_rem": 0.91,
+                "gemini_weekly_reset": w2,
+                "gemini_5h_rem": 0.96,
+                "gemini_5h_reset": h5_2,
+            },
+        )
+
+        # Case 1: Local PC switches to Pro #2 -> weekly_reset matches Pro #2 -> auto_switch!
+        snap_pro2 = {
+            "captured_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "gemini_weekly_rem": 0.90,
+            "gemini_weekly_reset": w2,
+            "gemini_5h_rem": 0.95,
+            "gemini_5h_reset": h5_2,
+        }
+        d1 = self.sch.evaluate_local_snapshot_owner(snap_pro2, now=now)
+        self.assertEqual(d1["action"], "auto_switch")
+        self.assertEqual(d1["account_id"], "pro-2")
+        self.assertEqual(d1["match_method"], "fingerprint_auto")
+
+        # Case 2: Local PC switches to brand-new unseen Pro #3 (100% dormant) -> suspect_switch (protects Pro #1!)
+        snap_new = {
+            "captured_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "gemini_weekly_rem": 1.0,
+            "gemini_weekly_reset": "1970-01-01T00:00:00Z",
+            "gemini_5h_rem": 1.0,
+            "gemini_5h_reset": "1970-01-01T00:00:00Z",
+        }
+        d2 = self.sch.evaluate_local_snapshot_owner(snap_new, now=now)
+        self.assertEqual(d2["action"], "suspect_switch")
+
+        # Simulate quarantining pending_snapshot and then user confirming bind to pro-3
+        self.db.update_local_host_state({"switch_suspected": True, "pending_snapshot": snap_new})
+        self.db.switch_local_active_account("pro-3", match_method="manual", commit_pending=True)
+        self.assertEqual(self.db.get_local_host_state()["active_account_id"], "pro-3")
+        self.assertFalse(self.db.get_local_host_state()["switch_suspected"])
+        # Pro #1 must remain unpolluted at 0.74!
+        self.assertAlmostEqual(self.db.get_latest_snapshot("pro-1")["gemini_weekly_rem"], 0.74, places=4)
+        self.assertAlmostEqual(self.db.get_latest_snapshot("pro-3")["gemini_weekly_rem"], 1.0, places=4)
+
+        # Case 3: Local transcript events split by switch timestamp without duplication
+        before_ts = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        after_ts = (now + timedelta(seconds=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ev_list = [
+            {
+                "source_key": "c1:1:" + before_ts,
+                "conversation_id": "c1",
+                "ts": before_ts,
+                "model": "gemini-4-neon-high",
+                "model_family": "gemini-4-neon",
+                "pool_group": "gemini",
+                "input_tokens": 1000,
+                "cache_read_tokens": 9000,
+                "output_tokens": 200,
+                "cost_usd": 0.01,
+            },
+            {
+                "source_key": "c2:1:" + after_ts,
+                "conversation_id": "c2",
+                "ts": after_ts,
+                "model": "gemini-4-neon-high",
+                "model_family": "gemini-4-neon",
+                "pool_group": "gemini",
+                "input_tokens": 1000,
+                "cache_read_tokens": 9000,
+                "output_tokens": 200,
+                "cost_usd": 0.01,
+            },
+        ]
+        n1 = self.db.insert_local_usage_events(ev_list, fallback_account_id="pro-3")
+        self.assertEqual(n1, 2)
+        # Re-inserting same events inserts 0
+        n2 = self.db.insert_local_usage_events(ev_list, fallback_account_id="pro-3")
+        self.assertEqual(n2, 0)
+        rows = {r["source_key"]: r["account_id"] for r in self.db.query_rows("SELECT source_key, account_id FROM usage_events")}
+        self.assertEqual(rows["c1:1:" + before_ts], "pro-1")
+        self.assertEqual(rows["c2:1:" + after_ts], "pro-3")
+
+    def test_refund_rebound_current_5h_zero_and_3p_pricing(self) -> None:
+        """Verify same-cycle Google refund doesn't trigger fake reset, current_5h=0 doesn't leak weekly %, and 3P pricing is current."""
+        # 1. Updated 2026-12 3P pricing
+        fam_o, grp_o, cost_o = compute_turn_cost_usd("claude-opus-5-5", "2026-12-13T00:00:00Z", 1_000_000, 0, 0)
+        fam_s, grp_s, cost_s = compute_turn_cost_usd("claude-sonnet-5-5", "2026-12-13T00:00:00Z", 1_000_000, 0, 0)
+        fam_f, grp_f, cost_f = compute_turn_cost_usd("claude-fable-5-2", "2026-12-13T00:00:00Z", 1_000_000, 0, 0)
+        self.assertEqual((fam_o, grp_o), ("claude-opus-5-5", "3p"))
+        self.assertEqual((fam_s, grp_s), ("claude-sonnet-5-5", "3p"))
+        self.assertEqual((fam_f, grp_f), ("claude-fable-5-2", "3p"))
+        self.assertAlmostEqual(cost_o, 4.00, places=4)
+        self.assertAlmostEqual(cost_s, 2.00, places=4)
+        self.assertAlmostEqual(cost_f, 8.00, places=4)
+
+        # 2. Same-cycle pre-reservation dip & refund must net to true delta without reset_detected=1
+        now = datetime.now(timezone.utc)
+        w_rst = (now + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        h5_rst = (now + timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t1 = (now - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t2 = (now - timedelta(minutes=19)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t3 = (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        self.db.record_quota_snapshot(
+            "pro-3",
+            {"captured_at": t1, "gemini_weekly_rem": 0.9997, "gemini_weekly_reset": w_rst, "gemini_5h_rem": 1.0, "gemini_5h_reset": h5_rst},
+        )
+        self.db.record_quota_snapshot(
+            "pro-3",
+            {"captured_at": t2, "gemini_weekly_rem": 0.9897, "gemini_weekly_reset": w_rst, "gemini_5h_rem": 0.9899, "gemini_5h_reset": h5_rst},
+        )
+        self.db.record_quota_snapshot(
+            "pro-3",
+            {"captured_at": t3, "gemini_weekly_rem": 0.9996, "gemini_weekly_reset": w_rst, "gemini_5h_rem": 0.9995, "gemini_5h_reset": h5_rst},
+        )
+        d_rows = self.db.query_rows(
+            "SELECT pool, SUM(delta_fraction) AS s, MAX(reset_detected) AS r FROM quota_deltas WHERE account_id='pro-3' GROUP BY pool"
+        )
+        d_map = {r["pool"]: r for r in d_rows}
+        self.assertAlmostEqual(d_map["gemini_weekly"]["s"], 0.0001, places=5)
+        self.assertEqual(d_map["gemini_weekly"]["r"], 0)
+        self.assertAlmostEqual(d_map["gemini_5h"]["s"], 0.0005, places=5)
+        self.assertEqual(d_map["gemini_5h"]["r"], 0)
+
+        # 3. Account with 84% weekly burn but 0% current 5h burn must show 0% weekly deduction in current_5h view
+        w4_rst = (now + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.db.record_quota_snapshot(
+            "pro-4",
+            {"captured_at": t3, "gemini_weekly_rem": 0.16, "gemini_weekly_reset": w4_rst, "gemini_5h_rem": 1.0, "gemini_5h_reset": "1970-01-01T00:00:00Z"},
+        )
+        old_ts = (now - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.db.insert_usage_events(
+            "pro-4",
+            [
+                {
+                    "source_key": f"p4:{i}:{old_ts}",
+                    "conversation_id": "p4c",
+                    "ts": old_ts,
+                    "model": "gemini-4-neon-xhigh",
+                    "model_family": "gemini-4-neon",
+                    "pool_group": "gemini",
+                    "input_tokens": 100_000,
+                    "cache_read_tokens": 1_900_000,
+                    "output_tokens": 10_000,
+                    "cost_usd": 0.735,
+                }
+                for i in range(135)
+            ],
+        )
+        dash5h = compute_dashboard_analytics(self.db, account_ids=["pro-4"], time_range="current_5h")
+        k5 = dash5h["kpis"]
+        self.assertEqual(k5["window_cost_usd"], 0.0)
+        self.assertEqual(k5["window_weekly_deduction_pct"], 0.0)
+        self.assertEqual(k5["window_h5_deduction_pct"], 0.0)
+        self.assertGreater(k5["billing_mix"]["cache_read_tokens"], 0)
+        self.assertTrue(len(dash5h["capacity_table_baseline"]) >= 3)
+
+        # 4. 1% check-in reservation hold ($0.016-$0.05) must NOT corrupt weekly ($4.54) or 5h ($1.60) pool value!
+        ping_ts = (now - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.db.record_quota_snapshot(
+            "pro-3",
+            {"captured_at": ping_ts, "gemini_weekly_rem": 0.99, "gemini_weekly_reset": w_rst, "gemini_5h_rem": 0.99, "gemini_5h_reset": h5_rst},
+        )
+        self.db.insert_usage_events(
+            "pro-3",
+            [
+                {
+                    "source_key": f"p3ping:{i}:{ping_ts}",
+                    "conversation_id": "p3ping",
+                    "ts": ping_ts,
+                    "model": "gemini-4-hydrogen-low",
+                    "model_family": "gemini-4-hydrogen",
+                    "pool_group": "gemini",
+                    "input_tokens": 10_000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 50,
+                    "cost_usd": 0.016,
+                }
+                for i in range(2)
+            ],
+        )
+        self.db.record_quota_snapshot(
+            "pro-4",
+            {"captured_at": ping_ts, "gemini_weekly_rem": 0.15, "gemini_weekly_reset": w4_rst, "gemini_5h_rem": 0.99, "gemini_5h_reset": h5_rst},
+        )
+        self.db.insert_usage_events(
+            "pro-4",
+            [
+                {
+                    "source_key": f"p4ping:0:{ping_ts}",
+                    "conversation_id": "p4ping",
+                    "ts": ping_ts,
+                    "model": "gemini-4-hydrogen-low",
+                    "model_family": "gemini-4-hydrogen",
+                    "pool_group": "gemini",
+                    "input_tokens": 10_000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 50,
+                    "cost_usd": 0.016,
+                }
+            ],
+        )
+        d_p3 = compute_dashboard_analytics(self.db, account_ids=["pro-3"], time_range="7d")
+        self.assertEqual(d_p3["calibration_mode"], "tier_fallback")
+        self.assertGreater(d_p3["kpis"]["weekly_pool_value_usd"], 100.0)
+        self.assertGreater(d_p3["kpis"]["h5_pool_value_usd"], 20.0)
+
+        d_p4 = compute_dashboard_analytics(self.db, account_ids=["pro-4"], time_range="7d")
+        self.assertGreater(d_p4["kpis"]["weekly_pool_value_usd"], 100.0)
+        self.assertGreater(d_p4["kpis"]["h5_pool_value_usd"], 20.0)
+        self.assertAlmostEqual(d_p4["kpis"]["ratio_5h_to_weekly"], 4.0, places=1)
+
+
+class TestHttpServerEndpoints(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.ctx = HubContext(Path(self._tmp.name) / "api.db", start_scheduler=False)
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.ctx))
+        self.port = self.srv.server_address[1]
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+        self._tmp.cleanup()
+
+    def _req(self, path: str, method: str = "GET", body: dict | None = None, headers: dict | None = None):
+        url = f"http://127.0.0.1:{self.port}{path}"
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        hdrs = {"Content-Type": "application/json", **(headers or {})}
+        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    def test_health_dashboard_and_agent_push(self) -> None:
+        code, health = self._req("/api/health")
+        self.assertEqual(code, 200)
+        self.assertTrue(health["ok"])
+
+        code, dash = self._req("/api/dashboard")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(dash["accounts"]), 4)
+        self.assertEqual(dash["local_host"]["active_account_id"], "pro-1")
+        token = dash["settings"]["hub_api_token"]
+
+        # Test manual bind endpoint switching local active slot to pro-2
+        code, bind_res = self._req("/api/local/bind", method="POST", body={"account_id": "pro-2"})
+        self.assertEqual(code, 200)
+        self.assertEqual(bind_res["local_host"]["active_account_id"], "pro-2")
+
+        # Test 3P pool query, current_5h window & JSON backup export
+        code, dash3p = self._req("/api/dashboard?pool=3p")
+        self.assertEqual(code, 200)
+        self.assertEqual(dash3p["pool_group"], "3p")
+        code, dash5h = self._req("/api/dashboard?range=current_5h")
+        self.assertEqual(code, 200)
+        self.assertEqual(dash5h["time_range"], "current_5h")
+        code, bak = self._req("/api/export/backup")
+        self.assertEqual(code, 200)
+        self.assertEqual(bak["version"], 2)
+        self.assertIn("accounts", bak)
+
+        # Unauthorized push rejected
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self._req("/api/agent/push", method="POST", body={"account_id": "pro-2"})
+        self.assertEqual(cm.exception.code, 401)
+
+        # Authorized push ingests snapshot + event
+        code, push_res = self._req(
+            "/api/agent/push",
+            method="POST",
+            headers={"Authorization": f"Bearer {token}"},
+            body={
+                "account_id": "pro-2",
+                "usage_payload": {
+                    "gemini_weekly_rem": 0.92,
+                    "gemini_weekly_reset": "2026-12-20T00:00:00Z",
+                    "gemini_5h_rem": 0.98,
+                    "gemini_5h_reset": "2026-12-13T10:00:00Z",
+                },
+                "events": [
+                    ["c1:1:2026-12-13T03:00:00Z", "c1", "2026-12-13T03:00:00Z", "gemini-4-neon-high", 10000, 90000, 2000]
+                ],
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(push_res["new_events"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

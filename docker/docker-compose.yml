@@ -1,0 +1,38 @@
+services:
+  agy-pro-2:
+    build: .
+    container_name: agy-pro-2
+    restart: unless-stopped
+    volumes:
+      - agy_pro_2_home:/home/agyuser/.gemini
+      - agy_pro_2_cfg:/home/agyuser/.config
+      - agy_pro_2_share:/home/agyuser/.local/share
+
+  agy-pro-3:
+    build: .
+    container_name: agy-pro-3
+    restart: unless-stopped
+    volumes:
+      - agy_pro_3_home:/home/agyuser/.gemini
+      - agy_pro_3_cfg:/home/agyuser/.config
+      - agy_pro_3_share:/home/agyuser/.local/share
+
+  agy-pro-4:
+    build: .
+    container_name: agy-pro-4
+    restart: unless-stopped
+    volumes:
+      - agy_pro_4_home:/home/agyuser/.gemini
+      - agy_pro_4_cfg:/home/agyuser/.config
+      - agy_pro_4_share:/home/agyuser/.local/share
+
+volumes:
+  agy_pro_2_home:
+  agy_pro_2_cfg:
+  agy_pro_2_share:
+  agy_pro_3_home:
+  agy_pro_3_cfg:
+  agy_pro_3_share:
+  agy_pro_4_home:
+  agy_pro_4_cfg:
+  agy_pro_4_share:
