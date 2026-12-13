@@ -20,10 +20,30 @@ from pricing import compute_turn_cost_usd
 
 
 def _popen_kwargs() -> dict[str, Any]:
-    kwargs: dict[str, Any] = {}
+    kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL}
     if sys.platform == "win32":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = subprocess.SW_HIDE
+        kwargs["startupinfo"] = si
     return kwargs
+
+
+def _resolve_wsl_exe(exe: str = "wsl.exe") -> str:
+    """Prefer modern Store/MSI WSL binary directly over the System32 forwarding stub.
+
+    Invoking C:\\Windows\\System32\\wsl.exe spawns a child C:\\Program Files\\WSL\\wsl.exe,
+    which can briefly flash a console window on WSL VM cold-start from GUI apps.
+    """
+    if sys.platform == "win32" and exe.lower() in ("wsl", "wsl.exe"):
+        for base in (os.environ.get("ProgramFiles"), r"C:\Program Files"):
+            if not base:
+                continue
+            cand = Path(base) / "WSL" / "wsl.exe"
+            if cand.is_file():
+                return str(cand)
+    return exe
 
 
 def _extract_json_object(stdout: str) -> dict[str, Any]:
@@ -289,8 +309,11 @@ def _hydrate_remote_tuples(
 
 
 def _run_subprocess(cmd: list[str], timeout: int = 60) -> subprocess.CompletedProcess[str]:
+    exec_cmd = list(cmd)
+    if exec_cmd and sys.platform == "win32" and exec_cmd[0].lower() in ("wsl", "wsl.exe"):
+        exec_cmd[0] = _resolve_wsl_exe(exec_cmd[0])
     return subprocess.run(
-        cmd,
+        exec_cmd,
         capture_output=True,
         text=True,
         encoding="utf-8",

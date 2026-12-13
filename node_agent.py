@@ -18,6 +18,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -77,6 +78,17 @@ def extract_json(stdout: str) -> dict[str, Any]:
     raise ValueError(f"Non-JSON output: {text[:200]}")
 
 
+def _popen_kwargs() -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = subprocess.SW_HIDE
+        kwargs["startupinfo"] = si
+    return kwargs
+
+
 def run_agy_usage(agy_bin: str) -> dict[str, Any]:
     proc = subprocess.run(
         [resolve_agy(agy_bin), "usage", "--json"],
@@ -85,6 +97,7 @@ def run_agy_usage(agy_bin: str) -> dict[str, Any]:
         encoding="utf-8",
         errors="replace",
         timeout=60,
+        **_popen_kwargs(),
     )
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout or f"rc={proc.returncode}").strip())
@@ -110,6 +123,7 @@ def run_agy_checkin(agy_bin: str, model: str, prompt: str, timeout: int = 90) ->
         encoding="utf-8",
         errors="replace",
         timeout=timeout + 20,
+        **_popen_kwargs(),
     )
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout or f"rc={proc.returncode}").strip())

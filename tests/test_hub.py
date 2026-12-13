@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 from alerts import build_webhook_request, detect_webhook_type
 from analytics import compute_dashboard_analytics
-from collectors import _build_remote_wrapper, parse_agy_usage_payload
+from collectors import _build_remote_wrapper, _popen_kwargs, _resolve_wsl_exe, parse_agy_usage_payload
 from db import Database
 from pricing import compute_turn_cost_usd
 from scheduler import (
@@ -55,6 +55,16 @@ class TestPricingAndParser(unittest.TestCase):
         self.assertIn("mybox", cmd)
         self.assertIn("HOME=/data/home", cmd[-1])
         self.assertIn("agy usage --json", cmd[-1])
+
+    def test_windows_subprocess_hidden_kwargs(self) -> None:
+        kw = _popen_kwargs()
+        self.assertIn("stdin", kw)
+        if sys.platform == "win32":
+            self.assertIn("creationflags", kw)
+            self.assertIn("startupinfo", kw)
+            self.assertEqual(kw["startupinfo"].wShowWindow, 0)
+            resolved = _resolve_wsl_exe("wsl.exe")
+            self.assertTrue(resolved.lower().endswith("wsl.exe"))
 
     def test_parse_real_agy_usage_envelope(self) -> None:
         sample = {

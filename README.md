@@ -29,7 +29,7 @@
 ## 快速开始
 
 ### 方式 A：直接运行 Windows 便携桌面版（推荐，无需装 Python）
-1. 前往 [Releases](https://github.com/leoncc9/agy-hub/releases) 下载 `AntigravityProHub-v1.0.0-win-x64.zip` 并解压到任意目录。
+1. 前往 [Releases](https://github.com/leoncc9/agy-hub/releases) 下载最新版 Windows 便携压缩包（`AntigravityProHub-*-win-x64.zip`）并解压到任意目录。
 2. 双击 `AntigravityProHub.exe` 启动（需本机已安装官方 `agy` CLI）。
 3. 点击窗口右上角 `×` 会最小化到系统托盘持续后台守护；在右上角 **设置** 中可一键开启 **Windows 开机自启**。
 
