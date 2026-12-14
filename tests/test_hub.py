@@ -20,6 +20,7 @@ from alerts import build_webhook_request, detect_webhook_type
 from analytics import compute_dashboard_analytics
 from collectors import (
     _build_remote_wrapper,
+    _format_agy_error,
     _popen_kwargs,
     _resolve_wsl_exe,
     _run_subprocess,
@@ -454,6 +455,26 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
         sch2._handle_health_transition("pro-2", h_ok)
         self.assertEqual(len(alerts_seen), 2)
         self.assertEqual(alerts_seen[1]["level"], "info")
+
+        # Exponential backoff on expired-reset refresh retries prevents 15s offline retry storms
+        self.assertEqual(HubScheduler._reset_refresh_backoff_sec(0, 900), 60.0)
+        self.assertEqual(HubScheduler._reset_refresh_backoff_sec(1, 900), 120.0)
+        self.assertEqual(HubScheduler._reset_refresh_backoff_sec(2, 900), 240.0)
+        self.assertEqual(HubScheduler._reset_refresh_backoff_sec(5, 900), 900.0)
+
+        # Failed check-in attempt on pro-4 must NOT lock pro-3's stagger window; only success reserves it
+        with tempfile.TemporaryDirectory() as td2:
+            db3 = Database(Path(td2) / "stagger.db")
+            sch3 = HubScheduler(db3)
+            import time as _t
+            sch3._last_checkin_attempt_mono["pro-4:gemini"] = _t.monotonic()
+            self.assertFalse(sch3._is_stagger_deferred("pro-3", now, {"stagger_enabled": True, "stagger_min_gap_min": 60}))
+            sch3._last_checkin_success_mono["pro-4:gemini"] = _t.monotonic()
+            self.assertTrue(sch3._is_stagger_deferred("pro-3", now, {"stagger_enabled": True, "stagger_min_gap_min": 60}))
+
+        # Friendly proxy/OAuth hint on transient offline sign-in error
+        hinted = _format_agy_error("agy usage failed (wsl)", "Error: Please sign in to view account usage.")
+        self.assertIn("TUN", hinted)
 
     def test_local_account_switch_fingerprint_and_guard(self) -> None:
         now = datetime.now(timezone.utc)

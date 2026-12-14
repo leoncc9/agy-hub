@@ -104,7 +104,9 @@ class HubScheduler:
         self._locks_guard = threading.Lock()
         self._last_poll_mono: dict[str, float] = {}
         self._last_local_poll_mono: float = 0.0
+        self._local_fail_streak: int = 0
         self._last_checkin_attempt_mono: dict[str, float] = {}
+        self._last_checkin_success_mono: dict[str, float] = {}
         self.started_at: str = utc_now_iso()
         self.last_tick_at: str = ""
 
@@ -344,6 +346,7 @@ class HubScheduler:
                     "switch_reason": "",
                 }
             )
+            self._local_fail_streak = 0
             return {
                 "ok": True,
                 "account_id": target_id,
@@ -353,16 +356,27 @@ class HubScheduler:
                 "new_events": new_events,
             }
         except Exception as exc:
+            self._local_fail_streak += 1
             self.db.update_local_host_state(
                 {"last_sync_at": utc_now_iso(), "last_sync_status": "error", "last_sync_error": str(exc)}
             )
             aid = (self.db.get_local_host_state().get("active_account_id") or "")
             if aid:
-                health = self.db.record_account_failure(aid, str(exc))
-                self._handle_health_transition(aid, health, str(exc))
+                acc_obj = self.db.get_account(aid)
+                # Avoid double-counting local PC errors onto an account that has its own independent remote node
+                if acc_obj and acc_obj.get("transport") not in REMOTE_POLL_TRANSPORTS:
+                    health = self.db.record_account_failure(aid, str(exc))
+                    self._handle_health_transition(aid, health, str(exc))
             return {"ok": False, "error": str(exc)}
         finally:
             self._local_lock.release()
+
+    @staticmethod
+    def _reset_refresh_backoff_sec(failures: int, poll_interval: int) -> float:
+        """Throttle expired-reset refresh retries with exponential backoff (60s -> 120s -> 240s -> ... -> poll_interval)."""
+        if failures <= 0:
+            return min(float(poll_interval), 60.0)
+        return float(min(poll_interval, 60 * (2 ** min(int(failures), 5))))
 
     def _tick(self) -> None:
         settings = self.db.get_all_settings()
@@ -377,14 +391,18 @@ class HubScheduler:
         # ---- 1. Local Host Sync & Smart Check-in ----
         lstate = self.db.get_local_host_state()
         lsnap = lstate.get("last_snapshot")
-        local_due_poll = (now_mono - self._last_local_poll_mono) >= poll_interval
+        local_elapsed = now_mono - self._last_local_poll_mono
+        local_due_poll = self._last_local_poll_mono <= 0.0 or local_elapsed >= poll_interval
+        local_retry_gap = self._reset_refresh_backoff_sec(self._local_fail_streak, poll_interval)
         local_due_reset = False
         if isinstance(lsnap, dict):
             rst_dt = parse_iso(lsnap.get("gemini_5h_reset"))
             if rst_dt and rst_dt.year > 1971 and now >= (rst_dt + timedelta(seconds=after_reset_delay)):
-                local_due_reset = True
-        if local_due_poll or local_due_reset or lsnap is None:
+                local_due_reset = local_elapsed >= local_retry_gap
+        local_sync_ok = lstate.get("last_sync_status") != "error"
+        if local_due_poll or local_due_reset or (lsnap is None and local_elapsed >= local_retry_gap):
             res = self.sync_local_host(include_transcripts=True)
+            local_sync_ok = bool(res.get("ok"))
             if res.get("ok") and not res.get("switch_suspected"):
                 lsnap = res.get("snapshot")
                 lstate = self.db.get_local_host_state()
@@ -392,6 +410,7 @@ class HubScheduler:
         active_local_id = lstate.get("active_account_id") or ""
         if (
             global_checkin
+            and local_sync_ok
             and active_local_id
             and not lstate.get("switch_suspected")
             and isinstance(lsnap, dict)
@@ -413,23 +432,28 @@ class HubScheduler:
                 continue
 
             snap = self.db.get_latest_snapshot(aid)
-            due_for_poll = (now_mono - self._last_poll_mono.get(aid, 0.0)) >= poll_interval
+            last_p = self._last_poll_mono.get(aid, 0.0)
+            elapsed = now_mono - last_p
+            due_for_poll = last_p <= 0.0 or elapsed >= poll_interval
+            retry_gap = self._reset_refresh_backoff_sec(int(acc.get("consecutive_failures") or 0), poll_interval)
             due_for_reset_refresh = False
             if snap:
                 rst_dt = parse_iso(snap.get("gemini_5h_reset"))
                 if rst_dt and rst_dt.year > 1971 and now >= (rst_dt + timedelta(seconds=after_reset_delay)):
-                    due_for_reset_refresh = True
+                    due_for_reset_refresh = elapsed >= retry_gap
 
-            if due_for_poll or due_for_reset_refresh or snap is None:
+            node_sync_ok = acc.get("last_sync_status") != "error"
+            if due_for_poll or due_for_reset_refresh or (snap is None and elapsed >= retry_gap):
                 res = self.sync_account(aid, include_transcripts=True)
+                node_sync_ok = bool(res.get("ok"))
                 if res.get("ok"):
                     snap = res.get("snapshot")
 
-            if global_checkin and acc["checkin_enabled"] and snap:
+            if global_checkin and node_sync_ok and acc["checkin_enabled"] and snap:
                 if self._needs_gemini_checkin(aid, snap, now, after_reset_delay, cooldown_sec):
                     self.checkin_account(aid, trigger_type="auto_smart", pool_group="gemini")
 
-            if global_checkin and acc.get("checkin_3p_enabled") and snap:
+            if global_checkin and node_sync_ok and acc.get("checkin_3p_enabled") and snap:
                 if self._needs_3p_checkin(aid, snap, now, after_reset_delay, cooldown_sec):
                     self.checkin_account(aid, trigger_type="auto_smart", pool_group="3p")
 
@@ -499,9 +523,10 @@ class HubScheduler:
                 orst = parse_iso(osnap.get("gemini_5h_reset"))
                 if orst and circular_5h_distance_min(proposed_reset, orst) < min_gap:
                     return True
-            # Also guard against two dormant accounts firing simultaneously before snapshots refresh
-            last_att = self._last_checkin_attempt_mono.get(f"{oid}:gemini", 0.0)
-            if last_att > 0 and (time.monotonic() - last_att) < (min_gap * 60):
+            # Only reserve stagger slot for another account if its check-in actually SUCCEEDED
+            # (a failed offline attempt on one account must never block other healthy accounts for 60m).
+            last_ok = self._last_checkin_success_mono.get(f"{oid}:gemini", 0.0)
+            if last_ok > 0 and (time.monotonic() - last_ok) < (min_gap * 60):
                 return True
         return False
 
@@ -538,12 +563,13 @@ class HubScheduler:
             if now < (rst_dt + timedelta(seconds=total_delay)):
                 return False
 
-        if (time.monotonic() - self._last_checkin_attempt_mono.get(f"{account_id}:gemini", 0.0)) < cooldown_sec:
-            return False
         last_log = self.db.get_last_checkin_log(account_id, "gemini")
+        eff_cooldown = min(cooldown_sec, 300) if (last_log and last_log.get("status") == "error") else cooldown_sec
+        if (time.monotonic() - self._last_checkin_attempt_mono.get(f"{account_id}:gemini", 0.0)) < eff_cooldown:
+            return False
         if last_log:
             last_dt = parse_iso(last_log.get("started_at"))
-            if last_dt and (now - last_dt).total_seconds() < cooldown_sec:
+            if last_dt and (now - last_dt).total_seconds() < eff_cooldown:
                 return False
 
         # Smart staggered check-in spacing across pool accounts
@@ -755,6 +781,8 @@ class HubScheduler:
                 pass
 
             finished_at = utc_now_iso()
+            if res["status"] == "success":
+                self._last_checkin_success_mono[f"{account_id}:{pool_group}"] = time.monotonic()
             self.db.update_account_last_checkin(account_id, finished_at)
             log_id = self.db.record_checkin_log(
                 {

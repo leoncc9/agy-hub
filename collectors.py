@@ -450,13 +450,24 @@ def _http_json_request(
     return json.loads(raw)
 
 
+def _format_agy_error(prefix: str, raw_err: str) -> str:
+    msg = (raw_err or "").strip()[:400]
+    low = msg.lower()
+    if "please sign in" in low or "authentication required" in low:
+        return (
+            f"{prefix}: {msg}\n"
+            "提示：若刚开机或刚切代理，常见于外网/TUN 未连通导致 OAuth 刷新失败，代理恢复后会自动恢复；若代理正常仍报此错请重新登录。"
+        )
+    return f"{prefix}: {msg}"
+
+
 def fetch_local_usage(agy_bin: str = "agy", timeout: int = 60) -> dict[str, Any]:
     """Fetch live quota snapshot directly from this PC's official `agy usage --json`."""
     exe = _resolve_local_agy(agy_bin)
     proc = _run_subprocess([exe, "usage", "--json"], timeout=timeout)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-        raise RuntimeError(f"local agy usage failed: {err[:400]}")
+        raise RuntimeError(_format_agy_error("local agy usage failed", err))
     payload = _extract_json_object(proc.stdout)
     return parse_agy_usage_payload(payload)
 
@@ -500,7 +511,7 @@ def fetch_account_usage(account: dict[str, Any], timeout: int = 60) -> dict[str,
 
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-        raise RuntimeError(f"agy usage failed ({transport}): {err[:400]}")
+        raise RuntimeError(_format_agy_error(f"agy usage failed ({transport})", err))
 
     payload = _extract_json_object(proc.stdout)
     return parse_agy_usage_payload(payload)
@@ -638,7 +649,7 @@ def trigger_account_checkin(
     duration = round(time.monotonic() - t0, 2)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-        raise RuntimeError(f"agy check-in failed: {err[:400]}")
+        raise RuntimeError(_format_agy_error("agy check-in failed", err))
 
     payload = _extract_json_object(proc.stdout)
     status = payload.get("status")
