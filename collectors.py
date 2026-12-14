@@ -5,6 +5,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -18,6 +19,10 @@ from typing import Any
 from db import parse_iso, utc_now_iso
 from pricing import compute_turn_cost_usd
 from win_hidden_exec import run_on_hidden_desktop
+
+if sys.platform == "win32":
+    # Ask wsl.exe to emit UTF-8 diagnostic output instead of UTF-16LE with embedded NUL bytes
+    os.environ.setdefault("WSL_UTF8", "1")
 
 
 def _popen_kwargs() -> dict[str, Any]:
@@ -455,8 +460,57 @@ def _http_json_request(
     return json.loads(raw)
 
 
+_TRANSIENT_NET_MARKERS = (
+    ": eof",
+    "unexpected eof",
+    "connection reset by peer",
+    "broken pipe",
+    "tls handshake timeout",
+    "i/o timeout",
+    "temporary failure in name resolution",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+)
+
+
+def _clean_cli_error_text(raw_err: str) -> str:
+    """Strip Windows wsl.exe UTF-16LE/UTF-8 localhost-proxy boilerplate so real agy errors stay readable."""
+    text = raw_err or ""
+    if not text:
+        return ""
+    # Strip complete UTF-16LE wsl.exe diagnostic lines before line-splitting (CJK UTF-16LE bytes can contain 0x0A/0x0D)
+    if "\x00" in text:
+        def _drop_utf16_wsl_banner(m: re.Match[str]) -> str:
+            compact = m.group(0).replace("\x00", "").lower()
+            if "localhost" in compact or "nat" in compact or "proxy" in compact:
+                return ""
+            return m.group(0).replace("\x00", "")
+
+        text = re.sub(r"w\x00s\x00l\x00:.*?(?:\r\x00\n\x00|\n\x00)", _drop_utf16_wsl_banner, text, flags=re.DOTALL | re.IGNORECASE)
+        text = text.replace("\x00", "")
+    kept: list[str] = []
+    for line in text.replace("\r\n", "\n").splitlines():
+        s = line.strip()
+        low = s.lower()
+        if low.startswith("wsl:") and (
+            "localhost" in low or "代理" in s or "proxy" in low or "nat" in low
+        ):
+            continue
+        if s:
+            kept.append(s)
+    return "\n".join(kept).strip()
+
+
+def _is_transient_network_error(raw_err: str) -> bool:
+    low = _clean_cli_error_text(raw_err).lower()
+    if "please sign in" in low or "authentication required" in low:
+        return False
+    return any(m in low for m in _TRANSIENT_NET_MARKERS)
+
+
 def _format_agy_error(prefix: str, raw_err: str) -> str:
-    msg = (raw_err or "").strip()[:400]
+    msg = _clean_cli_error_text(raw_err)[:400]
     low = msg.lower()
     if "please sign in" in low or "authentication required" in low:
         return (
@@ -469,7 +523,13 @@ def _format_agy_error(prefix: str, raw_err: str) -> str:
 def fetch_local_usage(agy_bin: str = "agy", timeout: int = 60) -> dict[str, Any]:
     """Fetch live quota snapshot directly from this PC's official `agy usage --json`."""
     exe = _resolve_local_agy(agy_bin)
-    proc = _run_subprocess([exe, "usage", "--json"], timeout=timeout)
+    cmd = [exe, "usage", "--json"]
+    proc = _run_subprocess(cmd, timeout=timeout)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+        if _is_transient_network_error(err):
+            time.sleep(1.5)
+            proc = _run_subprocess(cmd, timeout=timeout)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
         raise RuntimeError(_format_agy_error("local agy usage failed", err))
@@ -513,6 +573,11 @@ def fetch_account_usage(account: dict[str, Any], timeout: int = 60) -> dict[str,
         remote_cmd = f"{_linux_agy_prefix(agy_bin)} usage --json"
         cmd = _build_remote_wrapper(transport, cfg, remote_cmd)
         proc = _run_subprocess(cmd, timeout=timeout)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+            if _is_transient_network_error(err):
+                time.sleep(1.5)
+                proc = _run_subprocess(cmd, timeout=timeout)
 
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()

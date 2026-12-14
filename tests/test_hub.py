@@ -190,6 +190,77 @@ class TestPricingAndParser(unittest.TestCase):
         self.assertEqual(snap["p3_5h_rem"], 1.0)
         self.assertEqual(snap["p3_5h_reset"], "1970-01-01T00:00:00Z")
 
+    def test_wsl_stderr_mojibake_cleaning_and_transient_eof_retry(self) -> None:
+        from unittest.mock import patch
+        import subprocess
+        import collectors
+
+        # 1. UTF-16LE wsl.exe localhost-proxy warning decoded as UTF-8 must be stripped cleanly
+        utf16_banner = "wsl: 检测到 localhost 代理配置，但未镜像到 WSL。NAT 模式下的 WSL 不支持 localhost 代理。\r\n".encode(
+            "utf-16-le"
+        ).decode("utf-8", errors="replace")
+        raw_err = (
+            utf16_banner
+            + 'Error: Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF'
+        )
+        formatted = collectors._format_agy_error("agy usage failed (wsl)", raw_err)
+        self.assertEqual(
+            formatted,
+            'agy usage failed (wsl): Error: Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF',
+        )
+        self.assertNotIn("\x00", formatted)
+        self.assertTrue(collectors._is_transient_network_error(raw_err))
+        self.assertFalse(collectors._is_transient_network_error("Error: Please sign in to view account usage."))
+
+        # 2. Transient EOF retries once and succeeds
+        ok_stdout = json.dumps(
+            {
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini Models",
+                                "buckets": [
+                                    {"id": "gemini-weekly", "remaining_fraction": 0.99, "reset_time": "2026-12-20T00:00:00Z"},
+                                    {"id": "gemini-5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"},
+                                ],
+                            }
+                        ]
+                    },
+                }
+            }
+        )
+        calls = []
+
+        def fake_run(cmd, timeout=60):
+            calls.append(cmd)
+            if len(calls) == 1:
+                return subprocess.CompletedProcess(cmd, 1, "", raw_err)
+            return subprocess.CompletedProcess(cmd, 0, ok_stdout, "")
+
+        acc = {
+            "id": "pro-4",
+            "transport": "wsl",
+            "transport_config": {"wsl_distro": "Ubuntu-24.04", "wsl_user": "demo", "agy_bin": "/usr/local/bin/agy"},
+        }
+        with patch.object(collectors, "_run_subprocess", side_effect=fake_run), patch.object(collectors.time, "sleep"):
+            snap = collectors.fetch_account_usage(acc)
+        self.assertEqual(len(calls), 2)
+        self.assertAlmostEqual(snap["gemini_weekly_rem"], 0.99, places=4)
+
+        # 3. Non-transient auth error does NOT retry
+        auth_calls = []
+
+        def fake_auth_fail(cmd, timeout=60):
+            auth_calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1, "", "Error: Please sign in to view account usage.")
+
+        with patch.object(collectors, "_run_subprocess", side_effect=fake_auth_fail), patch.object(collectors.time, "sleep"):
+            with self.assertRaises(RuntimeError):
+                collectors.fetch_account_usage(acc)
+        self.assertEqual(len(auth_calls), 1)
+
 
 class TestAnalyticsAndScheduler(unittest.TestCase):
     def setUp(self) -> None:
