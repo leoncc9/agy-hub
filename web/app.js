@@ -1363,6 +1363,23 @@
   });
 
   // Boot & Auto-refresh every 30s
-  loadDashboard();
+  let _firstPaintNotified = false;
+  function notifyDesktopWindowReady() {
+    if (_firstPaintNotified) return;
+    _firstPaintNotified = true;
+    const sendReady = () => {
+      fetch("/api/window/ready", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      }).catch(() => {});
+    };
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => requestAnimationFrame(sendReady));
+    } else {
+      sendReady();
+    }
+  }
+  Promise.resolve(loadDashboard()).finally(notifyDesktopWindowReady);
   setInterval(loadDashboard, 30000);
 })();

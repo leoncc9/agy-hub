@@ -68,12 +68,14 @@ class HubContext:
         start_scheduler: bool = True,
         desktop_mode: bool = False,
         on_show_window: Callable[[], None] | None = None,
+        on_window_ready: Callable[[], None] | None = None,
         on_checkin_event: Callable[[dict[str, Any]], None] | None = None,
         on_alert_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.db = Database(db_path)
         self.desktop_mode = desktop_mode
         self.on_show_window = on_show_window
+        self.on_window_ready = on_window_ready
         self.on_alert_event = on_alert_event
         self.scheduler = HubScheduler(
             self.db, on_checkin_event=on_checkin_event, on_alert_event=on_alert_event
@@ -356,6 +358,12 @@ def make_handler(ctx: HubContext):
                 if path == "/api/window/show":
                     if ctx.on_show_window:
                         ctx.on_show_window()
+                    self._send_json({"ok": True, "desktop_mode": ctx.desktop_mode})
+                    return
+
+                if path == "/api/window/ready":
+                    if ctx.on_window_ready:
+                        ctx.on_window_ready()
                     self._send_json({"ok": True, "desktop_mode": ctx.desktop_mode})
                     return
 

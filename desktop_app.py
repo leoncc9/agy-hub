@@ -118,16 +118,43 @@ def _apply_windows_dark_titlebar_and_icon(title: str, ico_path: Path | None) -> 
         pass
 
 
-def _bring_window_to_front(title: str) -> None:
+def _set_window_layered_alpha(hwnd: int, alpha: int, strip_layered: bool = False) -> bool:
+    """Adjust top-level HWND opacity via pure Win32 WS_EX_LAYERED (never calls WinForms RecreateHandle).
+
+    Using alpha=1 during initial WebView2 load keeps Chromium out of Windows occlusion throttling so
+    requestAnimationFrame + GPU compositing finish completely before flipping to alpha=255 in one vblank.
+    """
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        LWA_ALPHA = 0x00000002
+        ex = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE))
+        if strip_layered:
+            if ex & WS_EX_LAYERED:
+                user32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)
+                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex & ~WS_EX_LAYERED)
+            return True
+        if not (ex & WS_EX_LAYERED):
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED)
+        return bool(user32.SetLayeredWindowAttributes(hwnd, 0, max(0, min(255, int(alpha))), LWA_ALPHA))
+    except Exception:
+        return False
+
+
+def _bring_window_to_front(title: str, hwnd: int = 0) -> None:
     if sys.platform != "win32":
         return
     try:
         user32 = ctypes.windll.user32
-        hwnd = user32.FindWindowW(None, title)
-        if hwnd:
+        target = hwnd or int(user32.FindWindowW(None, title))
+        if target:
             SW_RESTORE = 9
-            user32.ShowWindow(hwnd, SW_RESTORE)
-            user32.SetForegroundWindow(hwnd)
+            if user32.IsIconic(target):
+                user32.ShowWindow(target, SW_RESTORE)
+            user32.SetForegroundWindow(target)
     except Exception:
         pass
 
@@ -147,6 +174,54 @@ class DesktopHubApp:
         self._quitting = False
         self._minimized_notice_shown = False
         self._stop_tooltip_event = threading.Event()
+        self._hwnd: int = 0
+        self._masked: bool = False
+        self._initial_revealed: bool = False
+        self._reveal_lock = threading.Lock()
+
+    def _mask_window(self, hwnd: int, alpha: int = 1) -> None:
+        if not hwnd or sys.platform != "win32":
+            return
+        with self._reveal_lock:
+            self._hwnd = hwnd
+            if _set_window_layered_alpha(hwnd, alpha, strip_layered=False):
+                self._masked = True
+
+    def _unmask_window(self) -> None:
+        if sys.platform != "win32":
+            return
+        with self._reveal_lock:
+            hwnd = self._hwnd
+            if not hwnd:
+                try:
+                    hwnd = int(ctypes.windll.user32.FindWindowW(None, WINDOW_TITLE))
+                except Exception:
+                    hwnd = 0
+            if not hwnd:
+                return
+            self._hwnd = hwnd
+            if self._masked:
+                # Flip to alpha=255 first so DWM presents the already-composited WebView2 frame in one vblank,
+                # then strip WS_EX_LAYERED 80ms later to restore a normal unlayered native window.
+                _set_window_layered_alpha(hwnd, 255, strip_layered=False)
+                self._masked = False
+                t = threading.Timer(0.08, lambda h=hwnd: _set_window_layered_alpha(h, 255, strip_layered=True))
+                t.daemon = True
+                t.start()
+
+    def _reveal_initial_window(self) -> None:
+        if self.start_minimized or self._quitting:
+            return
+        with self._reveal_lock:
+            if self._initial_revealed:
+                return
+            self._initial_revealed = True
+        self._unmask_window()
+        if self._hwnd:
+            _apply_windows_dark_titlebar_and_icon_hwnd(self._hwnd, _get_ico_path())
+            _bring_window_to_front(WINDOW_TITLE, self._hwnd)
+        else:
+            _bring_window_to_front(WINDOW_TITLE)
 
     def _notify(self, title: str, message: str) -> None:
         if self.tray:
@@ -180,12 +255,19 @@ class DesktopHubApp:
     def show_window(self) -> None:
         if not self.window:
             return
+        with self._reveal_lock:
+            self._initial_revealed = True
+        self._unmask_window()
         try:
             self.window.show()
             self.window.restore()
         except Exception:
             pass
-        _bring_window_to_front(WINDOW_TITLE)
+        if self._hwnd:
+            _apply_windows_dark_titlebar_and_icon_hwnd(self._hwnd, _get_ico_path())
+            _bring_window_to_front(WINDOW_TITLE, self._hwnd)
+        else:
+            _bring_window_to_front(WINDOW_TITLE)
 
     def hide_to_tray(self) -> None:
         if self.window:
@@ -351,6 +433,7 @@ class DesktopHubApp:
             start_scheduler=True,
             desktop_mode=True,
             on_show_window=self.show_window,
+            on_window_ready=self._reveal_initial_window,
             on_checkin_event=self._on_checkin_event,
             on_alert_event=self._on_alert_event,
         )
@@ -393,17 +476,32 @@ class DesktopHubApp:
         self.window.events.closing += self._on_window_closing
 
         def _on_before_show() -> None:
-            # Apply dark titlebar & icon directly via Win32 DWM BEFORE first browser.Show()
-            # (Never touch WinForms ShowInTaskbar here — that triggers RecreateHandle and breaks WebView2!)
+            # Apply dark titlebar & icon + WS_EX_LAYERED alpha=1 directly on native HWND BEFORE browser.Show().
+            # Never mutate WinForms ShowInTaskbar here (that triggers RecreateHandle and breaks WebView2).
+            # Unlike DWMWA_CLOAK, alpha=1 keeps Chromium GPU compositing + rAF running at full speed offscreen
+            # while hiding the intermediate empty/#121212 WebView2 frames until /api/window/ready flips alpha=255.
             try:
                 native = getattr(self.window, "native", None)
                 if native is not None:
                     hwnd = int(native.Handle.ToInt64())
                     _apply_windows_dark_titlebar_and_icon_hwnd(hwnd, _get_ico_path())
+                    self._mask_window(hwnd, alpha=0 if self.start_minimized else 1)
+                    if not self.start_minimized:
+                        t = threading.Timer(1.8, self._reveal_initial_window)
+                        t.daemon = True
+                        t.start()
             except Exception:
                 pass
 
+        def _on_loaded() -> None:
+            if not self.start_minimized:
+                # Backup reveal after DOM load in case /api/window/ready is delayed on cold boot
+                t = threading.Timer(0.75, self._reveal_initial_window)
+                t.daemon = True
+                t.start()
+
         self.window.events.before_show += _on_before_show
+        self.window.events.loaded += _on_loaded
 
         def _on_started() -> None:
             _apply_windows_dark_titlebar_and_icon(WINDOW_TITLE, _get_ico_path())
