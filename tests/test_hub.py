@@ -706,6 +706,34 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
         self.assertGreater(d_p4["kpis"]["h5_pool_value_usd"], 20.0)
         self.assertAlmostEqual(d_p4["kpis"]["ratio_5h_to_weekly"], 4.0, places=1)
 
+        # 5. Distorted early 5h ratio (e.g. 12% deduction with $2.10 spend -> 8.3x) must be guarded in tier_fallback too!
+        self.db.record_quota_snapshot(
+            "pro-4",
+            {"captured_at": ping_ts, "gemini_weekly_rem": 0.15, "gemini_weekly_reset": w4_rst, "gemini_5h_rem": 0.85, "gemini_5h_reset": h5_rst},
+        )
+        self.db.insert_usage_events(
+            "pro-4",
+            [
+                {
+                    "source_key": f"p4hold:{i}:{ping_ts}",
+                    "conversation_id": "p4hold",
+                    "ts": ping_ts,
+                    "model": "gemini-4-neon",
+                    "model_family": "gemini-4-neon",
+                    "pool_group": "gemini",
+                    "input_tokens": 50_000,
+                    "cache_read_tokens": 500_000,
+                    "output_tokens": 5_000,
+                    "cost_usd": 0.35,
+                }
+                for i in range(6)
+            ],
+        )
+        d_p3_guard = compute_dashboard_analytics(self.db, account_ids=["pro-3"], time_range="current_cycle")
+        self.assertEqual(d_p3_guard["calibration_mode"], "tier_fallback")
+        self.assertGreater(d_p3_guard["kpis"]["h5_pool_value_usd"], 20.0)
+        self.assertAlmostEqual(d_p3_guard["kpis"]["ratio_5h_to_weekly"], 4.0, places=1)
+
 
 class TestHttpServerEndpoints(unittest.TestCase):
     def setUp(self) -> None:

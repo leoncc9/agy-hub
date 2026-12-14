@@ -98,7 +98,7 @@ def compute_dashboard_analytics(
             if snap and is_cycle_active(snap.get(h5_rem_col), snap.get(h5_rst_col), now):
                 rst_dt = parse_iso(snap.get(h5_rst_col))
                 if rst_dt:
-                    cycle_starts_5h.append((rst_dt - timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+                    cycle_starts_5h.append((rst_dt - timedelta(hours=5, seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ"))
         if cycle_starts_5h:
             range_start_iso = min(cycle_starts_5h)
         else:
@@ -111,7 +111,7 @@ def compute_dashboard_analytics(
             if snap and is_reset_active(snap.get(w_rst_col), now):
                 rst_dt = parse_iso(snap.get(w_rst_col))
                 if rst_dt:
-                    cycle_starts.append((rst_dt - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+                    cycle_starts.append((rst_dt - timedelta(days=7, seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ"))
         if cycle_starts:
             range_start_iso = min(cycle_starts)
         else:
@@ -319,14 +319,17 @@ def compute_dashboard_analytics(
             aligned_turns += int(al["turns"] or 0)
 
     # Mode B: Current-cycle bootstrap (aligns active cycle usage_events with (1 - remaining_fraction))
-    # Require a meaningful sample (>=3% weekly / >=5% 5h, >=5 turns, >=$1/$0.50) so a 1-2 turn
-    # check-in ping paired with Google's temporary 1% pre-reservation hold never produces $1.60/$4.54!
+    # Require meaningful samples (>=3% weekly / >=10% 5h, >=5 turns, >=$1/$2) plus a realistic
+    # 5h/weekly ratio guard (2.5x–6.0x) so transient holds or boundary clock skew never distort pool value.
     MIN_CAL_W_DED = 0.03
     MIN_CAL_W_TURNS = 5
     MIN_CAL_W_COST = 1.0
-    MIN_CAL_H5_DED = 0.05
+    MIN_CAL_H5_DED = 0.10
     MIN_CAL_H5_TURNS = 5
-    MIN_CAL_H5_COST = 0.50
+    MIN_CAL_H5_COST = 2.00
+    MIN_H5_WEEKLY_RATIO = 2.5
+    MAX_H5_WEEKLY_RATIO = 6.0
+    CYCLE_BOUNDARY_GRACE_SEC = 30
 
     boot_w_ded = 0.0
     boot_w_cost = 0.0
@@ -354,7 +357,7 @@ def compute_dashboard_analytics(
             scope_active_w_ded += w_used
             rst_dt = parse_iso(w_rst)
             if rst_dt and w_used > 1e-5:
-                w_start = (rst_dt - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                w_start = (rst_dt - timedelta(days=7, seconds=CYCLE_BOUNDARY_GRACE_SEC)).strftime("%Y-%m-%dT%H:%M:%SZ")
                 r = db.query_rows(
                     """
                     SELECT COUNT(*) AS turns, COALESCE(SUM(cost_usd), 0.0) AS cost_usd
@@ -380,7 +383,7 @@ def compute_dashboard_analytics(
             scope_active_h5_ded += h5_used
             rst_dt = parse_iso(h5_rst)
             if rst_dt and h5_used > 1e-5:
-                h5_start = (rst_dt - timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                h5_start = (rst_dt - timedelta(hours=5, seconds=CYCLE_BOUNDARY_GRACE_SEC)).strftime("%Y-%m-%dT%H:%M:%SZ")
                 r = db.query_rows(
                     """
                     SELECT COUNT(*) AS turns, COALESCE(SUM(cost_usd), 0.0) AS cost_usd
@@ -443,7 +446,9 @@ def compute_dashboard_analytics(
         if boot_h5_ded >= MIN_CAL_H5_DED and boot_h5_cost >= MIN_CAL_H5_COST:
             cand_h5 = boot_h5_cost / boot_h5_ded
             # Guard against extreme ratio distortion from transient pre-deduction holds
-            if weekly_pool_value_usd is None or (2.0 <= (weekly_pool_value_usd / cand_h5) <= 8.0):
+            if weekly_pool_value_usd is None or (
+                MIN_H5_WEEKLY_RATIO <= (weekly_pool_value_usd / cand_h5) <= MAX_H5_WEEKLY_RATIO
+            ):
                 h5_pool_value_usd = cand_h5
         if h5_pool_value_usd is None and weekly_pool_value_usd is not None:
             h5_pool_value_usd = weekly_pool_value_usd / 4.0
@@ -481,7 +486,7 @@ def compute_dashboard_analytics(
                 w_used = max(0.0, 1.0 - float(w_rem))
                 rst_dt = parse_iso(w_rst)
                 if rst_dt and w_used >= MIN_CAL_W_DED:
-                    w_start = (rst_dt - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    w_start = (rst_dt - timedelta(days=7, seconds=CYCLE_BOUNDARY_GRACE_SEC)).strftime("%Y-%m-%dT%H:%M:%SZ")
                     r = db.query_rows(
                         "SELECT COUNT(*) AS turns, COALESCE(SUM(cost_usd), 0.0) AS cost_usd FROM usage_events "
                         "WHERE account_id = ? AND pool_group = ? AND ts >= ? AND ts <= ?",
@@ -495,7 +500,7 @@ def compute_dashboard_analytics(
                 h5_used = max(0.0, 1.0 - float(h5_rem))
                 rst_dt = parse_iso(h5_rst)
                 if rst_dt and h5_used >= MIN_CAL_H5_DED:
-                    h5_start = (rst_dt - timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    h5_start = (rst_dt - timedelta(hours=5, seconds=CYCLE_BOUNDARY_GRACE_SEC)).strftime("%Y-%m-%dT%H:%M:%SZ")
                     r = db.query_rows(
                         "SELECT COUNT(*) AS turns, COALESCE(SUM(cost_usd), 0.0) AS cost_usd FROM usage_events "
                         "WHERE account_id = ? AND pool_group = ? AND ts >= ? AND ts <= ?",
@@ -507,7 +512,11 @@ def compute_dashboard_analytics(
         if fb_w_ded >= MIN_CAL_W_DED and fb_w_cost >= MIN_CAL_W_COST:
             calibration_mode = "tier_fallback"
             weekly_pool_value_usd = fb_w_cost / fb_w_ded
-            h5_pool_value_usd = (fb_h5_cost / fb_h5_ded) if (fb_h5_ded >= MIN_CAL_H5_DED and fb_h5_cost >= MIN_CAL_H5_COST) else (weekly_pool_value_usd / 4.0)
+            fb_cand_h5 = (fb_h5_cost / fb_h5_ded) if (fb_h5_ded >= MIN_CAL_H5_DED and fb_h5_cost >= MIN_CAL_H5_COST) else None
+            if fb_cand_h5 and MIN_H5_WEEKLY_RATIO <= (weekly_pool_value_usd / fb_cand_h5) <= MAX_H5_WEEKLY_RATIO:
+                h5_pool_value_usd = fb_cand_h5
+            else:
+                h5_pool_value_usd = weekly_pool_value_usd / 4.0
             if h5_pool_value_usd and h5_pool_value_usd > 0:
                 ratio_5h_to_weekly = weekly_pool_value_usd / h5_pool_value_usd
             if range_key == "current_5h":
