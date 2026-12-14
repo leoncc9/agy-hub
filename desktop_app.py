@@ -70,22 +70,13 @@ def _try_wake_existing_instance(host: str, port: int) -> bool:
         return False
 
 
-def _apply_windows_dark_titlebar_and_icon(title: str, ico_path: Path | None) -> None:
-    """Apply Windows 10/11 immersive dark titlebar & custom icon to the native HWND."""
-    if sys.platform != "win32":
+def _apply_windows_dark_titlebar_and_icon_hwnd(hwnd: int, ico_path: Path | None) -> None:
+    """Apply Windows 10/11 immersive dark titlebar & custom icon directly to a known HWND."""
+    if sys.platform != "win32" or not hwnd:
         return
     try:
         user32 = ctypes.windll.user32
         dwmapi = ctypes.windll.dwmapi
-
-        hwnd = 0
-        for _ in range(40):
-            hwnd = user32.FindWindowW(None, title)
-            if hwnd:
-                break
-            time.sleep(0.1)
-        if not hwnd:
-            return
 
         # DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (fallback 19 on older Win10)
         val = ctypes.c_int(1)
@@ -106,6 +97,23 @@ def _apply_windows_dark_titlebar_and_icon(title: str, ico_path: Path | None) -> 
                 user32.SendMessageW(hwnd, WM_SETICON, 1, hicon_big)
             if hicon_small:
                 user32.SendMessageW(hwnd, WM_SETICON, 0, hicon_small)
+    except Exception:
+        pass
+
+
+def _apply_windows_dark_titlebar_and_icon(title: str, ico_path: Path | None) -> None:
+    """Apply Windows 10/11 immersive dark titlebar & custom icon to the native HWND."""
+    if sys.platform != "win32":
+        return
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = 0
+        for _ in range(40):
+            hwnd = user32.FindWindowW(None, title)
+            if hwnd:
+                break
+            time.sleep(0.1)
+        _apply_windows_dark_titlebar_and_icon_hwnd(hwnd, ico_path)
     except Exception:
         pass
 
@@ -138,6 +146,7 @@ class DesktopHubApp:
 
         self._quitting = False
         self._minimized_notice_shown = False
+        self._initial_reveal_done = False
         self._stop_tooltip_event = threading.Event()
 
     def _notify(self, title: str, message: str) -> None:
@@ -169,9 +178,30 @@ class DesktopHubApp:
             str(payload.get("message") or ""),
         )
 
+    def _set_taskbar_visible(self, visible: bool) -> None:
+        if not self.window:
+            return
+        try:
+            native = getattr(self.window, "native", None)
+            if native is None:
+                return
+            from System import Action  # type: ignore[import-not-found]
+
+            def _apply() -> None:
+                native.ShowInTaskbar = bool(visible)
+
+            if getattr(native, "InvokeRequired", False):
+                native.Invoke(Action(_apply))
+            else:
+                _apply()
+        except Exception:
+            pass
+
     def show_window(self) -> None:
         if not self.window:
             return
+        self._initial_reveal_done = True
+        self._set_taskbar_visible(True)
         try:
             self.window.show()
             self.window.restore()
@@ -372,6 +402,8 @@ class DesktopHubApp:
         storage_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "AntigravityProHub" / "webview2"
         storage_dir.mkdir(parents=True, exist_ok=True)
 
+        # Always create initially hidden so dark titlebar + icon + WebView2 dark canvas
+        # are fully applied BEFORE the first visible frame (eliminates white/unthemed startup flash).
         self.window = webview.create_window(
             title=WINDOW_TITLE,
             url=url,
@@ -379,16 +411,40 @@ class DesktopHubApp:
             height=880,
             min_size=(940, 640),
             background_color="#0c121c",
-            hidden=self.start_minimized,
+            hidden=True,
             text_select=True,
         )
         self.window.events.closing += self._on_window_closing
+
+        def _on_before_show() -> None:
+            # Fires synchronously on the WinForms UI thread BEFORE browser.Show()!
+            try:
+                native = getattr(self.window, "native", None)
+                if native is not None:
+                    native.ShowInTaskbar = False
+                    hwnd = int(native.Handle.ToInt64())
+                    _apply_windows_dark_titlebar_and_icon_hwnd(hwnd, _get_ico_path())
+            except Exception:
+                pass
+
+        def _reveal_once() -> None:
+            if self.start_minimized or self._initial_reveal_done or self._quitting:
+                return
+            self._initial_reveal_done = True
+            self.show_window()
+
+        self.window.events.before_show += _on_before_show
+        self.window.events.loaded += _reveal_once
 
         def _on_started() -> None:
             _apply_windows_dark_titlebar_and_icon(WINDOW_TITLE, _get_ico_path())
             self._refresh_tray_tooltip()
             if self.start_minimized:
                 self._notify(WINDOW_TITLE, "已在后台托盘静默运行，5h 自动签到守护已就绪。")
+            else:
+                # Safety fallback if loaded event fired earlier or took >1.2s
+                time.sleep(0.9)
+                _reveal_once()
 
         try:
             webview.start(
