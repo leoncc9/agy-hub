@@ -17,6 +17,7 @@ from typing import Any
 
 from db import parse_iso, utc_now_iso
 from pricing import compute_turn_cost_usd
+from win_hidden_exec import run_on_hidden_desktop
 
 
 def _popen_kwargs() -> dict[str, Any]:
@@ -336,6 +337,10 @@ def _run_subprocess(cmd: list[str], timeout: int = 60) -> subprocess.CompletedPr
     exec_cmd = list(cmd)
     if exec_cmd and sys.platform == "win32" and exec_cmd[0].lower() in ("wsl", "wsl.exe"):
         exec_cmd[0] = _resolve_wsl_exe(exec_cmd[0])
+    if sys.platform == "win32":
+        hidden_res = run_on_hidden_desktop(exec_cmd, timeout=timeout)
+        if hidden_res is not None:
+            return hidden_res
     try:
         return subprocess.run(
             exec_cmd,
