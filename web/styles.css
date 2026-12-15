@@ -160,6 +160,18 @@ html, body {
   background: rgba(148, 163, 184, 0.08);
 }
 
+.btn-privacy.is-masked {
+  color: var(--accent);
+  border-color: rgba(56, 189, 248, 0.35);
+  background: rgba(56, 189, 248, 0.1);
+}
+
+.btn-privacy.is-masked:hover:not(:disabled) {
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(56, 189, 248, 0.5);
+}
+
 .btn-danger-ghost {
   color: var(--red);
   border-color: rgba(248, 113, 113, 0.25);

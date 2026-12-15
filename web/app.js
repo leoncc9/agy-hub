@@ -1,12 +1,22 @@
 (() => {
   "use strict";
 
+  function loadMaskEmailPref() {
+    try {
+      const saved = localStorage.getItem("agy_hub_mask_emails");
+      return saved === null ? true : saved === "1";
+    } catch (_) {
+      return true;
+    }
+  }
+
   const state = {
     selectedAccountIds: [], // empty = all enabled
     timeRange: "7d",
     poolGroup: "gemini", // "gemini" | "3p"
     remainingBasis: "weekly", // "weekly" | "5h"
     mixBasis: "baseline", // "baseline" (14d stable avg) | "window" (selected window live)
+    maskEmails: loadMaskEmailPref(),
     dashboard: null,
     editingAccountId: null,
   };
@@ -15,6 +25,49 @@
     document.querySelectorAll("#remainingBasisToggle .mini-tab").forEach((b) => {
       b.classList.toggle("active", b.dataset.basis === state.remainingBasis);
     });
+  }
+
+  function maskEmail(email) {
+    const raw = String(email || "").trim();
+    if (!raw || !state.maskEmails) return raw;
+    const at = raw.indexOf("@");
+    if (at <= 0) {
+      return raw.length <= 2 ? raw[0] + "***" : raw.slice(0, 2) + "***";
+    }
+    const local = raw.slice(0, at);
+    const domain = raw.slice(at + 1);
+    let maskedLocal;
+    if (local.length <= 2) {
+      maskedLocal = local[0] + "***";
+    } else if (local.length <= 4) {
+      maskedLocal = local[0] + "***" + local.slice(-1);
+    } else {
+      maskedLocal = local.slice(0, 2) + "***" + local.slice(-1);
+    }
+    return `${maskedLocal}@${domain}`;
+  }
+
+  function maskEmailsInText(text) {
+    const raw = String(text || "");
+    if (!raw || !state.maskEmails) return raw;
+    return raw.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, (m) => maskEmail(m));
+  }
+
+  function syncMaskEmailUI() {
+    const btn = document.getElementById("maskEmailBtn");
+    const label = document.getElementById("maskEmailLabel");
+    const icon = document.getElementById("maskEmailIcon");
+    if (!btn) return;
+    const on = Boolean(state.maskEmails);
+    btn.classList.toggle("is-masked", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+    btn.title = on ? "点击显示完整邮箱（当前已开启隐私打码）" : "点击开启邮箱隐私打码（方便截图分享）";
+    if (label) label.textContent = on ? "邮箱已打码" : "邮箱打码";
+    if (icon) {
+      icon.innerHTML = on
+        ? '<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/>'
+        : '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>';
+    }
   }
 
   // ---- Formatters ----
@@ -200,7 +253,7 @@
     const sel = document.getElementById("localBindSelect");
     sel.innerHTML = accounts
       .map((a) => {
-        const label = a.email ? `${a.name} (${a.email})` : a.name;
+        const label = a.email ? `${a.name} (${maskEmail(a.email)})` : a.name;
         return `<option value="${escapeHtml(a.id)}" ${a.id === lh.active_account_id ? "selected" : ""}>${escapeHtml(label)}</option>`;
       })
       .join("");
@@ -223,7 +276,7 @@
       ? `
         <div class="switch-alert-box">
           <div class="switch-alert-title">检测到本机账号指纹突变，已自动暂停写入原账号防止串号</div>
-          <div class="switch-alert-desc">${escapeHtml(lh.switch_reason || "请确认当前本机登录的是账号池中的哪一个账号：")}</div>
+          <div class="switch-alert-desc">${escapeHtml(maskEmailsInText(lh.switch_reason || "请确认当前本机登录的是账号池中的哪一个账号："))}</div>
           <div class="switch-quick-btns">
             ${accounts
               .map(
@@ -251,11 +304,11 @@
             ${snap ? `<span class="acc-state-pill ${g5Cd.active ? "state-active" : "state-needs"}">${g5Cd.active ? "5h 周期运行中" : "待 5h 签到激活"}</span>` : ""}
           </div>
           <div class="local-meta-grid">
-            ${lh.active_account_email ? `<span>邮箱: ${escapeHtml(lh.active_account_email)}</span>` : `<span>邮箱: 未填写（可在池卡片「配置」中备注）</span>`}
+            ${lh.active_account_email ? `<span>邮箱: ${escapeHtml(maskEmail(lh.active_account_email))}</span>` : `<span>邮箱: 未填写（可在池卡片「配置」中备注）</span>`}
             <span>上次同步: ${fmtLocalTime(lh.last_sync_at)}</span>
             <span>3P (Claude/GPT): 周 ${p3W} · 5h ${p35}</span>
           </div>
-          ${hasErr ? `<div class="acc-error-banner">${escapeHtml(lh.last_sync_error)}</div>` : ""}
+          ${hasErr ? `<div class="acc-error-banner">${escapeHtml(maskEmailsInText(lh.last_sync_error))}</div>` : ""}
         </div>
 
         <div class="quota-bars">
@@ -545,7 +598,7 @@
                   ${Number(acc.consecutive_failures || 0) >= 2 ? `<span class="pill-fail-badge">连续失败 ${acc.consecutive_failures} 次</span>` : ""}
                 </div>
                 <div class="acc-meta">
-                  ${acc.email ? escapeHtml(acc.email) + " · " : ""}上次同步: ${fmtLocalTime(acc.last_sync_at)}
+                  ${acc.email ? escapeHtml(maskEmail(acc.email)) + " · " : ""}上次同步: ${fmtLocalTime(acc.last_sync_at)}
                 </div>
               </div>
               ${statePill}
@@ -578,7 +631,7 @@
               <span>窗口消耗: ${rangeCost} (${rangeTurns} 轮)</span>
             </div>
 
-            ${hasErr ? `<div class="acc-error-banner">${escapeHtml(acc.last_sync_error)}</div>` : ""}
+            ${hasErr ? `<div class="acc-error-banner">${escapeHtml(maskEmailsInText(acc.last_sync_error))}</div>` : ""}
 
             <div class="acc-actions">
               <label class="mini-switch ${!acc.enabled ? "is-disabled" : ""}">
@@ -1363,6 +1416,18 @@
   });
 
   // Boot & Auto-refresh every 30s
+  syncMaskEmailUI();
+  document.getElementById("maskEmailBtn")?.addEventListener("click", () => {
+    state.maskEmails = !state.maskEmails;
+    try {
+      localStorage.setItem("agy_hub_mask_emails", state.maskEmails ? "1" : "0");
+    } catch (_) {}
+    syncMaskEmailUI();
+    if (state.dashboard) {
+      renderAll(state.dashboard);
+    }
+  });
+
   let _firstPaintNotified = false;
   function notifyDesktopWindowReady() {
     if (_firstPaintNotified) return;
