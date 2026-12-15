@@ -819,13 +819,20 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
         self.assertGreater(d_p3_guard["kpis"]["h5_pool_value_usd"], 20.0)
         self.assertAlmostEqual(d_p3_guard["kpis"]["ratio_5h_to_weekly"], 4.0, places=1)
 
-    def test_pool_baseline_includes_instabox_accounts(self) -> None:
-        """Verify instabox/bot accounts are included in the 3-day pool baseline mix."""
+    def test_local_baseline_excludes_instabox_while_quota_includes_all(self) -> None:
+        """Verify local 3d cache baseline excludes instabox low-hit bot logs while ALL pool quotas remain summed."""
         now = datetime.now(timezone.utc)
         ts = (now - timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        w_rst = (now + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        h5_rst = (now + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.db.upsert_account({"id": "pro-1", "transport": "wsl", "enabled": True})
         self.db.upsert_account({"id": "pro-2", "transport": "instabox", "enabled": True})
         self.db.upsert_account({"id": "pro-3", "transport": "wsl", "enabled": True})
+
+        # Record quota snapshots for ALL 3 accounts (pro-1 50%, pro-2 instabox 80%, pro-3 100% -> sum = 2.30)
+        self.db.record_quota_snapshot("pro-1", {"captured_at": ts, "gemini_weekly_rem": 0.50, "gemini_weekly_reset": w_rst, "gemini_5h_rem": 0.60, "gemini_5h_reset": h5_rst})
+        self.db.record_quota_snapshot("pro-2", {"captured_at": ts, "gemini_weekly_rem": 0.80, "gemini_weekly_reset": w_rst, "gemini_5h_rem": 0.90, "gemini_5h_reset": h5_rst})
+        self.db.record_quota_snapshot("pro-3", {"captured_at": ts, "gemini_weekly_rem": 1.00, "gemini_weekly_reset": w_rst, "gemini_5h_rem": 1.00, "gemini_5h_reset": h5_rst})
 
         # pro-1: 1M tokens at 96% cache hit (960k cache, 40k fresh input)
         self.db.insert_usage_events(
@@ -866,17 +873,24 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
             ],
         )
 
-        # Combined pool 3d baseline must blend pro-1 (96%) + pro-2 (80%) = 88.0%
+        # 1. All-pool view: quota sum INCLUDES instabox (0.50+0.80+1.00=2.30), baseline stays pure local 96.0%!
         d_all = compute_dashboard_analytics(self.db, time_range="7d")
+        self.assertAlmostEqual(d_all["kpis"]["scope_weekly_rem_sum"], 2.30, places=4)
+        self.assertAlmostEqual(d_all["kpis"]["scope_h5_rem_sum"], 2.50, places=4)
         bm_all = d_all["kpis"]["baseline_mix"]
-        self.assertEqual(bm_all["source"], "pool_3d")
-        self.assertEqual(bm_all["tokens"], 2_000_000)
-        self.assertAlmostEqual(bm_all["cache_hit_rate_pct"], 88.0, places=1)
+        self.assertEqual(bm_all["source"], "local_3d")
+        self.assertEqual(bm_all["tokens"], 1_000_000)
+        self.assertAlmostEqual(bm_all["cache_hit_rate_pct"], 96.0, places=1)
 
-        # Dormant pro-3 also falls back to full pool 3d baseline (88.0%, including instabox)
+        # 2. Dormant dev account pro-3 also uses pure local 3d baseline (96.0%, not dragged down by instabox)
         d_p3 = compute_dashboard_analytics(self.db, account_ids=["pro-3"], time_range="7d")
-        self.assertEqual(d_p3["kpis"]["baseline_mix"]["source"], "pool_3d")
-        self.assertAlmostEqual(d_p3["kpis"]["baseline_mix"]["cache_hit_rate_pct"], 88.0, places=1)
+        self.assertEqual(d_p3["kpis"]["baseline_mix"]["source"], "local_3d")
+        self.assertAlmostEqual(d_p3["kpis"]["baseline_mix"]["cache_hit_rate_pct"], 96.0, places=1)
+
+        # 3. Single instabox account pro-2 uses its own self_3d baseline (80.0%)
+        d_p2 = compute_dashboard_analytics(self.db, account_ids=["pro-2"], time_range="7d")
+        self.assertEqual(d_p2["kpis"]["baseline_mix"]["source"], "self_3d")
+        self.assertAlmostEqual(d_p2["kpis"]["baseline_mix"]["cache_hit_rate_pct"], 80.0, places=1)
 
 
 class TestHttpServerEndpoints(unittest.TestCase):

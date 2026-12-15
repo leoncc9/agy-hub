@@ -142,11 +142,12 @@ def compute_dashboard_analytics(
     total_tokens = in_tok + ca_tok + out_tok
     window_cost_usd = float(agg.get("cost_usd") or 0.0)
 
-    # ---- 2. Cache Hit Rate & Billing Structure (Window + Stable 3d/14d Pool Baseline) ----
+    # ---- 2. Cache Hit Rate & Billing Structure (Window + Stable 3d/14d Local Coding Baseline) ----
     # Require >= 5 turns and >= 500K tokens to treat window cache mix as representative
     # (prevents 1-2 cold check-in pings with 0% cache from distorting capacity estimates).
     recent_14d = (now - timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    enabled_ids = [a["id"] for a in all_accounts if a["enabled"]]
+    scoped_is_instabox = all(a.get("transport") == "instabox" for a in scoped_accounts) if scoped_accounts else False
+    coding_ids = [a["id"] for a in all_accounts if a["enabled"] and a.get("transport") != "instabox"]
 
     def _query_mix(acc_list: list[str] | None, since_iso: str) -> tuple[int, int, int, int]:
         w_parts = ["pool_group = ?"]
@@ -186,10 +187,10 @@ def compute_dashboard_analytics(
         fb_source = "self_recent"
         if fb_tot < 500_000:
             fb_tot = 0
-        # Priority 3: All enabled pool accounts' recent 14d real turns (includes all remote/instabox nodes)
-        if fb_tot == 0 and enabled_ids:
-            fb_in, fb_ca, fb_out, fb_tot = _query_mix(enabled_ids, recent_14d)
-            fb_source = "pool_recent"
+        # Priority 3: Local/WSL coding accounts' recent 14d real turns (excludes instabox bot nodes)
+        if fb_tot == 0 and not scoped_is_instabox and coding_ids:
+            fb_in, fb_ca, fb_out, fb_tot = _query_mix(coding_ids, recent_14d)
+            fb_source = "local_recent"
             if fb_tot < 500_000:
                 fb_tot = 0
         # Priority 4: Any pool-wide recent 14d turns, then all-time turns
@@ -219,33 +220,24 @@ def compute_dashboard_analytics(
             structure_source = "preset"
             structure_tokens = 0
 
-    # Stable 3-day pool baseline mix (includes all enabled pool nodes; falls back to 14d if <500K tokens)
+    # Stable 3-day local coding baseline mix (excludes remote bot/instabox nodes from polluting local hit rate,
+    # while ALL enabled accounts still contribute their full remaining quota to scope_weekly_rem_sum/scope_h5_rem_sum).
     recent_3d = (now - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    b_in, b_ca, b_out, b_tot = 0, 0, 0, 0
-    b_source = "pool_3d"
-    if len(scoped_ids) == 1:
+    if scoped_is_instabox:
         b_in, b_ca, b_out, b_tot = _query_mix(scoped_ids, recent_3d)
         b_source = "self_3d"
-        if b_tot < 500_000 and enabled_ids:
-            b_in, b_ca, b_out, b_tot = _query_mix(enabled_ids, recent_3d)
-            b_source = "pool_3d"
-        if b_tot < 500_000 and enabled_ids:
-            b_in, b_ca, b_out, b_tot = _query_mix(enabled_ids, recent_14d)
-            b_source = "pool_14d"
+        if b_tot < 500_000:
+            b_in, b_ca, b_out, b_tot = _query_mix(scoped_ids, recent_14d)
+            b_source = "self_14d"
+    elif coding_ids:
+        b_in, b_ca, b_out, b_tot = _query_mix(coding_ids, recent_3d)
+        b_source = "local_3d"
+        if b_tot < 500_000:
+            b_in, b_ca, b_out, b_tot = _query_mix(coding_ids, recent_14d)
+            b_source = "local_14d"
     else:
-        pool_target = scoped_ids or enabled_ids
-        if pool_target:
-            b_in, b_ca, b_out, b_tot = _query_mix(pool_target, recent_3d)
-            b_source = "pool_3d"
-            if b_tot < 500_000:
-                b_in, b_ca, b_out, b_tot = _query_mix(pool_target, recent_14d)
-                b_source = "pool_14d"
-        if b_tot < 500_000 and enabled_ids and enabled_ids != pool_target:
-            b_in, b_ca, b_out, b_tot = _query_mix(enabled_ids, recent_3d)
-            b_source = "pool_3d"
-            if b_tot < 500_000:
-                b_in, b_ca, b_out, b_tot = _query_mix(enabled_ids, recent_14d)
-                b_source = "pool_14d"
+        b_in, b_ca, b_out, b_tot = 0, 0, 0, 0
+        b_source = "pool_14d"
     if b_tot < 500_000:
         b_in, b_ca, b_out, b_tot = _query_mix(None, recent_14d)
         b_source = "pool_14d"

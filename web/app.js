@@ -438,8 +438,8 @@
       k.cache_hit_rate_pct != null ? `${Number(k.cache_hit_rate_pct).toFixed(1)}%` : "--";
     const srcLabels = {
       self_recent: `参考本号近 14 天实测 (${fmtTokensCN(k.structure_tokens)})`,
+      local_recent: `参考本机号近 14 天实测 (${fmtTokensCN(k.structure_tokens)})`,
       pool_recent: `参考全池近 14 天实测 (${fmtTokensCN(k.structure_tokens)})`,
-      local_recent: `参考全池近 14 天实测 (${fmtTokensCN(k.structure_tokens)})`,
       pool_measured: `参考全池实测结构 (${fmtTokensCN(k.structure_tokens)})`,
       preset: "基准预设 (尚无对话日志)",
     };
@@ -461,25 +461,26 @@
     const scopeAccs = (data.accounts || []).filter((a) => (data.scope_account_ids || []).includes(a.id));
     const scopeLabel = state.selectedAccountIds.length === 1 && scopeAccs[0]
       ? scopeAccs[0].name
-      : `全池 ${k.scope_account_count || scopeAccs.length} 号`;
+      : `全池 ${k.scope_account_count || scopeAccs.length} 号(含全部额度)`;
     const mixPct = useBaselineMix
       ? Number(k.baseline_mix?.cache_hit_rate_pct ?? k.cache_hit_rate_pct ?? 0).toFixed(1)
       : Number(k.cache_hit_rate_pct ?? 0).toFixed(1);
     const mixNoteEl = document.getElementById("capacityMixNote");
     if (mixNoteEl) {
       if (useBaselineMix) {
-        const bSrc = k.baseline_mix?.source || "pool_3d";
+        const bSrc = k.baseline_mix?.source || "local_3d";
         const bLabelMap = {
-          pool_3d: `全池3天均线 ${mixPct}%`,
-          pool_14d: `全池14天均线 ${mixPct}%`,
-          self_3d: `本号3天均线 ${mixPct}%`,
-          self_14d: `本号14天均线 ${mixPct}%`,
-          pool_all: `全池历史均线 ${mixPct}%`,
-          preset: `预设均线 ${mixPct}%`,
+          local_3d: `折算按本机3天均线 ${mixPct}%`,
+          local_14d: `折算按本机14天均线 ${mixPct}%`,
+          self_3d: `折算按本号3天均线 ${mixPct}%`,
+          self_14d: `折算按本号14天均线 ${mixPct}%`,
+          pool_14d: `折算按全池14天均线 ${mixPct}%`,
+          pool_all: `折算按全池历史均线 ${mixPct}%`,
+          preset: `折算按预设均线 ${mixPct}%`,
         };
-        mixNoteEl.textContent = `范围: ${scopeLabel} · ${bLabelMap[bSrc] || `全池均线 ${mixPct}%`}`;
+        mixNoteEl.textContent = `额度: ${scopeLabel} · ${bLabelMap[bSrc] || `折算按本机均线 ${mixPct}%`}`;
       } else {
-        mixNoteEl.textContent = `范围: ${scopeLabel} · 当前窗口缓存 ${mixPct}%`;
+        mixNoteEl.textContent = `额度: ${scopeLabel} · 折算按当前窗口缓存 ${mixPct}%`;
       }
     }
 

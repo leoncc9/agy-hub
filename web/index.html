@@ -145,9 +145,9 @@
       <div class="capacity-header">
         <div class="capacity-title">等效模型 Token 容量估算</div>
         <div class="capacity-right">
-          <span class="capacity-note" id="capacityMixNote">按时序官网定价与全池 3 天均线缓存折算</span>
+          <span class="capacity-note" id="capacityMixNote">按时序官网定价与本机 3 天均线缓存折算</span>
           <div class="mini-toggle" id="mixBasisToggle">
-            <button class="mini-tab active" data-mix="baseline" title="按全池已启用账号（含全部后台节点）近 3 天平均缓存结构折算，样本不足时自动回退 14 天">全池3天均线</button>
+            <button class="mini-tab active" data-mix="baseline" title="额度汇总包含全部选中号；Token 折算按本机/WSL 开发号近 3 天均线（排除远程机器人节点，不拉低本机命中率）">本机3天均线</button>
             <button class="mini-tab" data-mix="window" title="按当前选中窗口的瞬时缓存命中率折算">当前窗口</button>
           </div>
           <div class="mini-toggle" id="remainingBasisToggle">
