@@ -1,7 +1,8 @@
 # Antigravity Pro Hub (`agy-hub`)
 
-面向多 **Google AI Pro** 账号的本地桌面看板、等效容量分析引擎与 **5 小时智能错峰签到守护进程**。
+面向单号或多 **Google AI Pro** 账号的本地桌面看板、等效容量分析引擎与 **5 小时智能错峰签到守护进程**。
 
+- **单号开箱即用，多号无缝扩展**：首次启动默认创建 1 个本机账号（`Pro #1`），单号用户解压双击即可直接查看实时额度、等效 Token 容量与后台自动 5h 签到，无需配置 WSL / SSH / Docker；有多个 Pro 号时随时点 `+ 添加池账号` 扩展。
 - **纯本地、零隐私上传**：所有快照、扣减流水、本地会话日志全部保存在本机 SQLite（`%LOCALAPPDATA%\AntigravityProHub\hub.db`）。
 - **只走官方接口**：所有额度读取与签到均通过官方 `agy usage --json` 与 `agy -p ... --model gemini-4-hydrogen-low` 完成，不接触、不篡改任何系统凭证库或登录 Token。
 - **开箱即用**：提供免 Python 环境的 Windows 桌面便携版（Edge WebView2 + 系统托盘 + Windows 11 暗色标题栏），也可直接以纯 Python 3.10+ 零依赖 Web 模式运行。

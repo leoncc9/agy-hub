@@ -265,7 +265,8 @@ class Database:
 
             count = conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]
             if count == 0:
-                # Pre-populate 4 clean Pro Pool slots (decoupled from local host!)
+                # Start cleanly with 1 local Pro account so single-account users work out of the box;
+                # multi-account users can add more pool slots anytime via "+ 添加池账号".
                 default_accounts = [
                     (
                         "pro-1",
@@ -281,80 +282,6 @@ class Database:
                         "claude-sonnet-5-5-low",
                         "ready",
                         1,
-                        now,
-                    ),
-                    (
-                        "pro-2",
-                        "Pro #2",
-                        "",
-                        "Pro",
-                        "local_only",
-                        json.dumps(
-                            {
-                                "wsl_distro": "Ubuntu-24.04",
-                                "wsl_user": "agypro2",
-                                "agy_bin": "agy",
-                                "brain_dir": "~/.gemini/antigravity/brain",
-                            },
-                            ensure_ascii=False,
-                        ),
-                        1,
-                        1,
-                        "gemini-4-hydrogen-low",
-                        0,
-                        "claude-sonnet-5-5-low",
-                        "unconfigured",
-                        2,
-                        now,
-                    ),
-                    (
-                        "pro-3",
-                        "Pro #3",
-                        "",
-                        "Pro",
-                        "local_only",
-                        json.dumps(
-                            {
-                                "wsl_distro": "Ubuntu-24.04",
-                                "wsl_user": "agypro3",
-                                "agy_bin": "agy",
-                                "brain_dir": "~/.gemini/antigravity/brain",
-                            },
-                            ensure_ascii=False,
-                        ),
-                        1,
-                        1,
-                        "gemini-4-hydrogen-low",
-                        0,
-                        "claude-sonnet-5-5-low",
-                        "unconfigured",
-                        3,
-                        now,
-                    ),
-                    (
-                        "pro-4",
-                        "Pro #4",
-                        "",
-                        "Pro",
-                        "local_only",
-                        json.dumps(
-                            {
-                                "ssh_host": "",
-                                "ssh_port": 22,
-                                "ssh_user": "root",
-                                "ssh_key": "",
-                                "agy_bin": "agy",
-                                "brain_dir": "~/.gemini/antigravity/brain",
-                            },
-                            ensure_ascii=False,
-                        ),
-                        1,
-                        1,
-                        "gemini-4-hydrogen-low",
-                        0,
-                        "claude-sonnet-5-5-low",
-                        "unconfigured",
-                        4,
                         now,
                     ),
                 ]

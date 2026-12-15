@@ -186,34 +186,40 @@
     renderScopeChips(data.accounts || []);
     renderHeroPanel(data);
     renderLocalHostPanel(data.local_host || {}, data.accounts || []);
-    renderPoolInsights(data.recommendation || {}, data.stagger_status || {}, data.settings || {});
+    renderPoolInsights(data.recommendation || {}, data.stagger_status || {}, data.settings || {}, data.accounts || []);
     renderAccountsGrid(data.accounts || [], data.recommendation || {});
     renderCheckinLogs(data.recent_checkins || []);
     renderBillingMixAndChart(data);
   }
 
-  function renderPoolInsights(rec, stag, settings) {
+  function renderPoolInsights(rec, stag, settings, accounts = []) {
     const bar = document.getElementById("poolInsightBar");
+    const enabledCount = accounts.filter((a) => a.enabled).length;
+    const singleAccountMode = enabledCount <= 1;
     const bestOverall = rec.best_overall;
     const bestNext = rec.best_next_switch;
-    let recHtml = `<span class="insight-rec">✦ <strong>切号推荐</strong>：同步 2 个以上账号后自动计算最优消耗顺序</span>`;
-    if (bestNext) {
+    let recHtml = singleAccountMode
+      ? `<span class="insight-rec">✦ <strong>单号本机模式</strong>：已启用本机 5h 自动签到守护；后续有更多 Pro 号可点右上角「+ 添加池账号」</span>`
+      : `<span class="insight-rec">✦ <strong>切号推荐</strong>：同步 2 个以上账号后自动计算最优消耗顺序</span>`;
+    if (!singleAccountMode && bestNext) {
       recHtml = `<span class="insight-rec">✦ <strong>推荐下个切入</strong>：<strong>${escapeHtml(bestNext.account_name)}</strong>（${escapeHtml(bestNext.reason)}）</span>`;
-    } else if (bestOverall) {
+    } else if (!singleAccountMode && bestOverall) {
       recHtml = `<span class="insight-rec">✦ <strong>当前最优</strong>：${escapeHtml(bestOverall.account_name)}（${escapeHtml(bestOverall.reason)}）</span>`;
     }
 
     const tags = [];
-    if (stag.enabled) {
-      if (stag.clustered) {
-        tags.push(`<span class="insight-tag warn">⚠ 周期偏聚拢：${escapeHtml((stag.clustered_pair || []).join(" & "))} 仅差 ${stag.min_gap_min} 分钟</span>`);
-      } else if (stag.min_gap_min != null) {
-        tags.push(`<span class="insight-tag ok">错峰健康 · 最小间距 ${stag.min_gap_min}m</span>`);
+    if (!singleAccountMode) {
+      if (stag.enabled) {
+        if (stag.clustered) {
+          tags.push(`<span class="insight-tag warn">⚠ 周期偏聚拢：${escapeHtml((stag.clustered_pair || []).join(" & "))} 仅差 ${stag.min_gap_min} 分钟</span>`);
+        } else if (stag.min_gap_min != null) {
+          tags.push(`<span class="insight-tag ok">错峰健康 · 最小间距 ${stag.min_gap_min}m</span>`);
+        } else {
+          tags.push(`<span class="insight-tag ok">自动错峰 ≥${stag.target_gap_min || 60}m 已开启</span>`);
+        }
       } else {
-        tags.push(`<span class="insight-tag ok">自动错峰 ≥${stag.target_gap_min || 60}m 已开启</span>`);
+        tags.push(`<span class="insight-tag">错峰已关闭</span>`);
       }
-    } else {
-      tags.push(`<span class="insight-tag">错峰已关闭</span>`);
     }
 
     if (stag.quiet_hours_active) {
@@ -522,12 +528,16 @@
     const active5hCount = withSnap.filter((a) => a.gemini_5h_active).length;
     const remoteCount = enabled.filter((a) => a.has_remote_node).length;
 
+    const remotePill =
+      remoteCount > 0 || enabled.length > 1
+        ? `<span class="summary-pill">后台独立节点 <strong>${remoteCount}/${enabled.length}</strong></span>`
+        : "";
     document.getElementById("fleetSummaryPills").innerHTML = `
       <span class="summary-pill">池内已录快照 <strong>${withSnap.length}/${enabled.length}</strong></span>
       <span class="summary-pill">汇总周池 <strong>${(totalWRem * 100).toFixed(0)}%</strong> / ${enabled.length * 100}%</span>
       <span class="summary-pill">汇总 5h 池 <strong>${(totalH5Rem * 100).toFixed(0)}%</strong> / ${enabled.length * 100}%</span>
       <span class="summary-pill">5h 周期运行 <strong>${active5hCount}/${enabled.length}</strong></span>
-      <span class="summary-pill">后台独立节点 <strong>${remoteCount}/${enabled.length}</strong></span>
+      ${remotePill}
     `;
 
     const transportNames = {

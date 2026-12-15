@@ -474,6 +474,8 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
         self.assertFalse(self.sch._needs_gemini_checkin("pro-1", dormant_snap, now, 60, 1800, settings=no_jitter_cfg))
 
     def test_stagger_jitter_recommender_and_webhooks(self) -> None:
+        for slot, name in (("pro-2", "Pro #2"), ("pro-3", "Pro #3"), ("pro-4", "Pro #4")):
+            self.db.upsert_account({"id": slot, "name": name, "transport": "local_only", "enabled": True})
         now = datetime.now(timezone.utc)
         # Quiet hours overnight wrap check
         qcfg = {"quiet_hours_enabled": True, "quiet_hours_start": "23:00", "quiet_hours_end": "06:00"}
@@ -550,6 +552,8 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
         # Failed check-in attempt on pro-4 must NOT lock pro-3's stagger window; only success reserves it
         with tempfile.TemporaryDirectory() as td2:
             db3 = Database(Path(td2) / "stagger.db")
+            db3.upsert_account({"id": "pro-3", "name": "Pro #3", "enabled": True})
+            db3.upsert_account({"id": "pro-4", "name": "Pro #4", "enabled": True})
             sch3 = HubScheduler(db3)
             import time as _t
             sch3._last_checkin_attempt_mono["pro-4:gemini"] = _t.monotonic()
@@ -562,6 +566,8 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
         self.assertIn("TUN", hinted)
 
     def test_local_account_switch_fingerprint_and_guard(self) -> None:
+        for slot, name in (("pro-2", "Pro #2"), ("pro-3", "Pro #3")):
+            self.db.upsert_account({"id": slot, "name": name, "transport": "local_only", "enabled": True})
         now = datetime.now(timezone.utc)
         w1 = (now + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
         w2 = (now + timedelta(days=3, hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -675,6 +681,8 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
         self.assertAlmostEqual(cost_f, 8.00, places=4)
 
         # 2. Same-cycle pre-reservation dip & refund must net to true delta without reset_detected=1
+        self.db.upsert_account({"id": "pro-3", "name": "Pro #3", "transport": "local_only", "enabled": True})
+        self.db.upsert_account({"id": "pro-4", "name": "Pro #4", "transport": "local_only", "enabled": True})
         now = datetime.now(timezone.utc)
         w_rst = (now + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
         h5_rst = (now + timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -895,6 +903,7 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
     def test_low_burn_calibration_guard_and_switch_grace_attribution(self) -> None:
         """Verify small-burn accounts borrow reliable pool Pro baseline, Day-0 early bootstrap still works,
         and manual bind backfills uncommitted turns executed right before clicking bind."""
+        self.db.upsert_account({"id": "pro-4", "name": "Pro #4", "transport": "local_only", "enabled": True})
         now = datetime.now(timezone.utc)
         w_rst1 = (now + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
         w_rst4 = (now + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1049,9 +1058,15 @@ class TestHttpServerEndpoints(unittest.TestCase):
 
         code, dash = self._req("/api/dashboard")
         self.assertEqual(code, 200)
-        self.assertEqual(len(dash["accounts"]), 4)
+        # Fresh installs start cleanly with 1 local Pro account for single-account out-of-the-box UX
+        self.assertEqual(len(dash["accounts"]), 1)
         self.assertEqual(dash["local_host"]["active_account_id"], "pro-1")
         token = dash["settings"]["hub_api_token"]
+
+        # Adding a second pool slot via API works cleanly
+        code, add_res = self._req("/api/accounts", method="POST", body={"id": "pro-2", "name": "Pro #2", "transport": "local_only", "enabled": True})
+        self.assertEqual(code, 201)
+        self.assertEqual(add_res["account"]["id"], "pro-2")
 
         # Test manual bind endpoint switching local active slot to pro-2
         code, bind_res = self._req("/api/local/bind", method="POST", body={"account_id": "pro-2"})
