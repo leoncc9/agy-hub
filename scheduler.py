@@ -303,6 +303,7 @@ class HubScheduler:
                         "last_sync_error": "",
                         "switch_suspected": True,
                         "pending_snapshot": snap,
+                        "pre_switch_sync_at": lstate.get("pre_switch_sync_at") or lstate.get("last_sync_at") or "",
                         "switch_reason": decision["reason"],
                     }
                 )
@@ -316,11 +317,33 @@ class HubScheduler:
 
             target_id = decision["account_id"]
             if action == "auto_switch" and target_id:
+                eff_start: str | None = None
+                prev_sync_iso = (
+                    (lstate.get("pre_switch_sync_at") or "")
+                    if lstate.get("switch_suspected")
+                    else (lstate.get("last_sync_at") or "")
+                )
+                prev_sync_dt = parse_iso(prev_sync_iso)
+                snap_dt = parse_iso(snap.get("captured_at")) or datetime.now(timezone.utc)
+                # 1. Exact 5h cycle activation time if target_id woke up inside (prev_sync_dt, snap_dt]
+                if is_cycle_active(snap.get("gemini_5h_rem"), snap.get("gemini_5h_reset"), snap_dt):
+                    h5_rst_dt = parse_iso(snap.get("gemini_5h_reset"))
+                    if h5_rst_dt:
+                        h5_start_dt = h5_rst_dt - timedelta(hours=5, seconds=30)
+                        if (prev_sync_dt is None or h5_start_dt >= prev_sync_dt) and h5_start_dt <= snap_dt:
+                            if (snap_dt - h5_start_dt).total_seconds() <= 3600:
+                                eff_start = h5_start_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+                # 2. Otherwise align boundary to previous confirmed local sync (within 2x poll interval)
+                if eff_start is None and prev_sync_dt is not None:
+                    max_back = max(int(settings.get("poll_interval_sec") or 300) * 2, 1800)
+                    if 0 < (snap_dt - prev_sync_dt).total_seconds() <= max_back:
+                        eff_start = prev_sync_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
                 self.db.switch_local_active_account(
                     target_id,
                     match_method=decision["match_method"],
                     weekly_reset_fp=snap.get("gemini_weekly_reset") or "",
                     commit_pending=False,
+                    effective_started_at=eff_start,
                 )
 
             saved_snap = None

@@ -8,7 +8,7 @@ import secrets
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -993,20 +993,71 @@ class Database:
         detected_email: str = "",
         weekly_reset_fp: str = "",
         commit_pending: bool = True,
+        effective_started_at: str | None = None,
     ) -> dict[str, Any]:
         """Bind local host to `account_id`, record session boundary, and optionally flush pending snapshot."""
         acc = self.get_account(account_id)
         if not acc:
             raise ValueError(f"Unknown account: {account_id}")
         now = utc_now_iso()
+        now_dt = parse_iso(now)
         prev_state = self.get_local_host_state()
         prev_id = prev_state.get("active_account_id") or ""
+        pending = prev_state.get("pending_snapshot") if commit_pending else None
 
+        session_start = now
         with self._lock, self._connect() as conn:
             if prev_id != account_id:
+                open_row = conn.execute(
+                    "SELECT started_at FROM local_sessions WHERE ended_at = '' ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                min_start_dt = parse_iso(open_row["started_at"]) if open_row else None
+                if prev_id:
+                    ev_row = conn.execute(
+                        "SELECT MAX(ts) AS max_ts FROM usage_events WHERE account_id = ? AND ts <= ?",
+                        (prev_id, now),
+                    ).fetchone()
+                    prev_ev_dt = parse_iso(ev_row["max_ts"]) if (ev_row and ev_row["max_ts"]) else None
+                    if prev_ev_dt is not None:
+                        ev_floor = prev_ev_dt + timedelta(seconds=1)
+                        if min_start_dt is None or ev_floor > min_start_dt:
+                            min_start_dt = ev_floor
+
+                prev_sync_iso = (
+                    (prev_state.get("pre_switch_sync_at") or "")
+                    if prev_state.get("switch_suspected")
+                    else (prev_state.get("last_sync_at") or "")
+                )
+                prev_sync_dt = parse_iso(prev_sync_iso)
+
+                cand_dt: datetime | None = None
+                if effective_started_at:
+                    cand_dt = parse_iso(effective_started_at)
+                elif isinstance(pending, dict) and parse_iso(pending.get("captured_at")):
+                    pend_dt = parse_iso(pending.get("captured_at"))
+                    if (
+                        pend_dt is not None
+                        and prev_sync_dt is not None
+                        and 0 < (pend_dt - prev_sync_dt).total_seconds() <= 1800
+                    ):
+                        cand_dt = max(prev_sync_dt, pend_dt - timedelta(seconds=120))
+                    else:
+                        cand_dt = pend_dt
+                elif match_method == "manual" and prev_sync_dt is not None and now_dt is not None:
+                    # Short 120s grace backfill catches turns executed right after switching accounts
+                    # before clicking bind, without ever crossing prev_id's last confirmed sync or turn.
+                    cand_dt = max(prev_sync_dt, now_dt - timedelta(seconds=120))
+
+                if cand_dt is not None and now_dt is not None:
+                    if min_start_dt is not None and cand_dt < min_start_dt:
+                        cand_dt = min_start_dt
+                    if cand_dt > now_dt:
+                        cand_dt = now_dt
+                    session_start = cand_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
                 conn.execute(
                     "UPDATE local_sessions SET ended_at = ? WHERE ended_at = ''",
-                    (now,),
+                    (session_start,),
                 )
                 conn.execute(
                     """
@@ -1014,13 +1065,12 @@ class Database:
                         account_id, started_at, ended_at, match_method, detected_email, weekly_reset_fp
                     ) VALUES (?, ?, '', ?, ?, ?)
                     """,
-                    (account_id, now, match_method, detected_email, weekly_reset_fp),
+                    (account_id, session_start, match_method, detected_email, weekly_reset_fp),
                 )
             # If email was detected and account has no email yet, populate it helpfully
             if detected_email and not acc.get("email"):
                 conn.execute("UPDATE accounts SET email = ? WHERE id = ?", (detected_email, account_id))
 
-        pending = prev_state.get("pending_snapshot") if commit_pending else None
         saved_snap = None
         if isinstance(pending, dict):
             saved_snap = self.record_quota_snapshot(account_id, pending)
@@ -1031,8 +1081,9 @@ class Database:
             "match_method": match_method,
             "switch_suspected": False,
             "pending_snapshot": None,
+            "pre_switch_sync_at": "",
             "switch_reason": "",
-            "switched_at": now if prev_id != account_id else (prev_state.get("switched_at") or now),
+            "switched_at": session_start if prev_id != account_id else (prev_state.get("switched_at") or now),
         }
         if detected_email:
             updates["detected_email"] = detected_email

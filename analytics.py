@@ -320,92 +320,148 @@ def compute_dashboard_analytics(
             aligned_turns += int(al["turns"] or 0)
 
     # Mode B: Current-cycle bootstrap (aligns active cycle usage_events with (1 - remaining_fraction))
-    # Require meaningful samples (>=3% weekly / >=10% 5h, >=5 turns, >=$1/$2) plus a realistic
-    # 5h/weekly ratio guard (2.5x–6.0x) so transient holds or boundary clock skew never distort pool value.
-    MIN_CAL_W_DED = 0.03
-    MIN_CAL_W_TURNS = 5
-    MIN_CAL_W_COST = 1.0
-    MIN_CAL_H5_DED = 0.10
-    MIN_CAL_H5_TURNS = 5
-    MIN_CAL_H5_COST = 2.00
+    # Two-tier calibration thresholds:
+    # - Reliable tier (>=15% weekly / >=25% 5h): immune to Google's transient ~1% pre-reservation holds
+    #   and small switch-boundary offsets; preferred for pool calibration and single-account self-calibration.
+    # - Early fallback tier (>=5% weekly / >=15% 5h): used ONLY when no account in the same tier has
+    #   reached reliable calibration yet (e.g. brand-new Day-0 user).
+    RELIABLE_CAL_W_DED = 0.15
+    RELIABLE_CAL_W_TURNS = 30
+    RELIABLE_CAL_W_COST = 10.0
+    RELIABLE_CAL_H5_DED = 0.25
+    RELIABLE_CAL_H5_TURNS = 20
+    RELIABLE_CAL_H5_COST = 5.0
+
+    EARLY_CAL_W_DED = 0.05
+    EARLY_CAL_W_TURNS = 10
+    EARLY_CAL_W_COST = 3.0
+    EARLY_CAL_H5_DED = 0.15
+    EARLY_CAL_H5_TURNS = 10
+    EARLY_CAL_H5_COST = 3.0
+
     MIN_H5_WEEKLY_RATIO = 2.5
     MAX_H5_WEEKLY_RATIO = 6.0
     CYCLE_BOUNDARY_GRACE_SEC = 30
 
-    boot_w_ded = 0.0
-    boot_w_cost = 0.0
-    boot_w_turns = 0
-    boot_h5_ded = 0.0
-    boot_h5_cost = 0.0
-    boot_h5_turns = 0
-    # Unfiltered active-cycle spend & deductions for accurate window display even on low-usage accounts
-    scope_active_w_ded = 0.0
-    scope_active_w_cost = 0.0
-    scope_active_w_turns = 0
-    scope_active_h5_ded = 0.0
-    scope_active_h5_cost = 0.0
-    scope_active_h5_turns = 0
+    def _collect_active_cycle_samples(target_ids: list[str]) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "scope_w_ded": 0.0,
+            "scope_w_cost": 0.0,
+            "scope_w_turns": 0,
+            "scope_h5_ded": 0.0,
+            "scope_h5_cost": 0.0,
+            "scope_h5_turns": 0,
+            "w_samples": [],
+            "h5_samples": [],
+        }
+        for aid in target_ids:
+            snap = latest_snaps.get(aid)
+            if not snap:
+                continue
+            # Weekly active cycle
+            w_rem = snap.get(w_rem_col)
+            w_rst = snap.get(w_rst_col)
+            if w_rem is not None and is_cycle_active(w_rem, w_rst, now):
+                w_used = max(0.0, 1.0 - float(w_rem))
+                out["scope_w_ded"] += w_used
+                rst_dt = parse_iso(w_rst)
+                if rst_dt and w_used > 1e-5:
+                    w_start = (rst_dt - timedelta(days=7, seconds=CYCLE_BOUNDARY_GRACE_SEC)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    r = db.query_rows(
+                        """
+                        SELECT COUNT(*) AS turns, COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+                        FROM usage_events
+                        WHERE account_id = ? AND pool_group = ? AND ts >= ? AND ts <= ?
+                        """,
+                        (aid, pool_group, w_start, snap["captured_at"]),
+                    )[0]
+                    rcost = float(r["cost_usd"] or 0.0)
+                    rturns = int(r["turns"] or 0)
+                    if rcost > 0:
+                        out["scope_w_cost"] += rcost
+                        out["scope_w_turns"] += rturns
+                    out["w_samples"].append((w_used, rcost, rturns))
+            # 5h active cycle
+            h5_rem = snap.get(h5_rem_col)
+            h5_rst = snap.get(h5_rst_col)
+            if h5_rem is not None and is_cycle_active(h5_rem, h5_rst, now):
+                h5_used = max(0.0, 1.0 - float(h5_rem))
+                out["scope_h5_ded"] += h5_used
+                rst_dt = parse_iso(h5_rst)
+                if rst_dt and h5_used > 1e-5:
+                    h5_start = (rst_dt - timedelta(hours=5, seconds=CYCLE_BOUNDARY_GRACE_SEC)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    r = db.query_rows(
+                        """
+                        SELECT COUNT(*) AS turns, COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+                        FROM usage_events
+                        WHERE account_id = ? AND pool_group = ? AND ts >= ? AND ts <= ?
+                        """,
+                        (aid, pool_group, h5_start, snap["captured_at"]),
+                    )[0]
+                    rcost = float(r["cost_usd"] or 0.0)
+                    rturns = int(r["turns"] or 0)
+                    if rcost > 0:
+                        out["scope_h5_cost"] += rcost
+                        out["scope_h5_turns"] += rturns
+                    out["h5_samples"].append((h5_used, rcost, rturns))
+        return out
 
-    for aid in scoped_ids:
-        snap = latest_snaps.get(aid)
-        if not snap:
-            continue
-        # Weekly active cycle
-        w_rem = snap.get(w_rem_col)
-        w_rst = snap.get(w_rst_col)
-        if w_rem is not None and is_cycle_active(w_rem, w_rst, now):
-            w_used = max(0.0, 1.0 - float(w_rem))
-            scope_active_w_ded += w_used
-            rst_dt = parse_iso(w_rst)
-            if rst_dt and w_used > 1e-5:
-                w_start = (rst_dt - timedelta(days=7, seconds=CYCLE_BOUNDARY_GRACE_SEC)).strftime("%Y-%m-%dT%H:%M:%SZ")
-                r = db.query_rows(
-                    """
-                    SELECT COUNT(*) AS turns, COALESCE(SUM(cost_usd), 0.0) AS cost_usd
-                    FROM usage_events
-                    WHERE account_id = ? AND pool_group = ? AND ts >= ? AND ts <= ?
-                    """,
-                    (aid, pool_group, w_start, snap["captured_at"]),
-                )[0]
-                rcost = float(r["cost_usd"] or 0.0)
-                rturns = int(r["turns"] or 0)
-                if rcost > 0:
-                    scope_active_w_cost += rcost
-                    scope_active_w_turns += rturns
-                if w_used >= MIN_CAL_W_DED and rturns >= MIN_CAL_W_TURNS and rcost >= MIN_CAL_W_COST:
-                    boot_w_ded += w_used
-                    boot_w_cost += rcost
-                    boot_w_turns += rturns
-        # 5h active cycle
-        h5_rem = snap.get(h5_rem_col)
-        h5_rst = snap.get(h5_rst_col)
-        if h5_rem is not None and is_cycle_active(h5_rem, h5_rst, now):
-            h5_used = max(0.0, 1.0 - float(h5_rem))
-            scope_active_h5_ded += h5_used
-            rst_dt = parse_iso(h5_rst)
-            if rst_dt and h5_used > 1e-5:
-                h5_start = (rst_dt - timedelta(hours=5, seconds=CYCLE_BOUNDARY_GRACE_SEC)).strftime("%Y-%m-%dT%H:%M:%SZ")
-                r = db.query_rows(
-                    """
-                    SELECT COUNT(*) AS turns, COALESCE(SUM(cost_usd), 0.0) AS cost_usd
-                    FROM usage_events
-                    WHERE account_id = ? AND pool_group = ? AND ts >= ? AND ts <= ?
-                    """,
-                    (aid, pool_group, h5_start, snap["captured_at"]),
-                )[0]
-                rcost = float(r["cost_usd"] or 0.0)
-                rturns = int(r["turns"] or 0)
-                if rcost > 0:
-                    scope_active_h5_cost += rcost
-                    scope_active_h5_turns += rturns
-                if h5_used >= MIN_CAL_H5_DED and rturns >= MIN_CAL_H5_TURNS and rcost >= MIN_CAL_H5_COST:
-                    boot_h5_ded += h5_used
-                    boot_h5_cost += rcost
-                    boot_h5_turns += rturns
+    def _calibrate_from_samples(
+        samples: dict[str, Any],
+        min_w_ded: float,
+        min_w_turns: int,
+        min_w_cost: float,
+        min_h5_ded: float,
+        min_h5_turns: int,
+        min_h5_cost: float,
+    ) -> tuple[float | None, float | None, float, float, int]:
+        w_ded = 0.0
+        w_cost = 0.0
+        w_turns = 0
+        for ded, cost, t in samples["w_samples"]:
+            if ded >= min_w_ded and t >= min_w_turns and cost >= min_w_cost:
+                w_ded += ded
+                w_cost += cost
+                w_turns += t
+        w_val = (w_cost / w_ded) if (w_ded >= min_w_ded and w_cost >= min_w_cost) else None
 
-    # Decide calibration source: promote to Delta Mode only once continuous multi-snapshot
-    # observation covers at least as much burn as current-cycle bootstrap (prevents Day-0 1h
-    # deltas from discarding a full week of active-cycle spend!).
+        # Per-account ratio guard on 5h samples prevents a single distorted account from skewing pooled 5h value
+        h5_ded = 0.0
+        h5_cost = 0.0
+        for ded, cost, t in samples["h5_samples"]:
+            if ded >= min_h5_ded and t >= min_h5_turns and cost >= min_h5_cost:
+                acc_h5_val = cost / ded
+                if w_val is not None and not (MIN_H5_WEEKLY_RATIO <= (w_val / acc_h5_val) <= MAX_H5_WEEKLY_RATIO):
+                    continue
+                h5_ded += ded
+                h5_cost += cost
+        h5_val = (h5_cost / h5_ded) if (h5_ded >= min_h5_ded and h5_cost >= min_h5_cost) else None
+        if h5_val is None and w_val is not None:
+            h5_val = w_val / 4.0
+        return w_val, h5_val, w_ded, h5_ded, w_turns
+
+    scoped_samples = _collect_active_cycle_samples(scoped_ids)
+    scope_active_w_ded = scoped_samples["scope_w_ded"]
+    scope_active_w_cost = scoped_samples["scope_w_cost"]
+    scope_active_w_turns = scoped_samples["scope_w_turns"]
+    scope_active_h5_ded = scoped_samples["scope_h5_ded"]
+    scope_active_h5_cost = scoped_samples["scope_h5_cost"]
+    scope_active_h5_turns = scoped_samples["scope_h5_turns"]
+
+    rel_w_val, rel_h5_val, boot_w_ded, boot_h5_ded, boot_w_turns = _calibrate_from_samples(
+        scoped_samples,
+        RELIABLE_CAL_W_DED,
+        RELIABLE_CAL_W_TURNS,
+        RELIABLE_CAL_W_COST,
+        RELIABLE_CAL_H5_DED,
+        RELIABLE_CAL_H5_TURNS,
+        RELIABLE_CAL_H5_COST,
+    )
+
+    # Decide calibration source:
+    # Tier 1: Scoped reliable Delta Mode or Bootstrap (>=15% weekly, >=$10, >=30 turns)
+    # Tier 2: Same-tier pool reliable baseline (`tier_fallback`) when filtered scope hasn't reached Tier 1 yet
+    # Tier 3: Early bootstrap (>=5% weekly, >=$3, >=10 turns) ONLY when no account in the tier has reliable data yet
     calibration_mode = "bootstrap"
     cal_weekly_ded = boot_w_ded
     cal_h5_ded = boot_h5_ded
@@ -421,8 +477,9 @@ def compute_dashboard_analytics(
 
     use_delta_mode = (
         range_key not in ("current_cycle", "current_5h")
-        and delta_w_total >= 0.02
-        and aligned_cost > 0
+        and delta_w_total >= RELIABLE_CAL_W_DED
+        and aligned_cost >= RELIABLE_CAL_W_COST
+        and aligned_turns >= RELIABLE_CAL_W_TURNS
         and delta_w_total >= (boot_w_ded * 0.85)
     )
 
@@ -431,102 +488,113 @@ def compute_dashboard_analytics(
         cal_weekly_ded = delta_w_total
         cal_h5_ded = delta_h5_total
         cal_turns = aligned_turns
+        weekly_pool_value_usd = aligned_cost / delta_w_total
+        if delta_h5_total >= RELIABLE_CAL_H5_DED:
+            cand_ratio = delta_h5_total / delta_w_total
+            if MIN_H5_WEEKLY_RATIO <= cand_ratio <= MAX_H5_WEEKLY_RATIO:
+                h5_pool_value_usd = aligned_cost / delta_h5_total
+                ratio_5h_to_weekly = cand_ratio
+        if h5_pool_value_usd is None:
+            h5_pool_value_usd = weekly_pool_value_usd / 4.0
+            ratio_5h_to_weekly = 4.0
+    elif rel_w_val is not None:
+        calibration_mode = "bootstrap"
+        weekly_pool_value_usd = rel_w_val
+        h5_pool_value_usd = rel_h5_val
+        if weekly_pool_value_usd and h5_pool_value_usd and h5_pool_value_usd > 0:
+            ratio_5h_to_weekly = weekly_pool_value_usd / h5_pool_value_usd
+
+    # Tier 2: Borrow calibrated same-tier baseline from the pool when filtered scope has insufficient burn
+    pool_samples: dict[str, Any] | None = None
+    if weekly_pool_value_usd is None and account_ids is not None:
+        scoped_tiers = {a.get("tier") or "Pro" for a in scoped_accounts}
+        same_tier_ids = [
+            a["id"]
+            for a in all_accounts
+            if a["enabled"] and (not scoped_tiers or (a.get("tier") or "Pro") in scoped_tiers)
+        ] or [a["id"] for a in all_accounts if a["enabled"]]
+        pool_samples = _collect_active_cycle_samples(same_tier_ids)
+        fb_w_val, fb_h5_val, _, _, _ = _calibrate_from_samples(
+            pool_samples,
+            RELIABLE_CAL_W_DED,
+            RELIABLE_CAL_W_TURNS,
+            RELIABLE_CAL_W_COST,
+            RELIABLE_CAL_H5_DED,
+            RELIABLE_CAL_H5_TURNS,
+            RELIABLE_CAL_H5_COST,
+        )
+        if fb_w_val is not None:
+            calibration_mode = "tier_fallback"
+            weekly_pool_value_usd = fb_w_val
+            h5_pool_value_usd = fb_h5_val
+            if weekly_pool_value_usd and h5_pool_value_usd and h5_pool_value_usd > 0:
+                ratio_5h_to_weekly = weekly_pool_value_usd / h5_pool_value_usd
+
+    # Tier 3: Early-bootstrap fallback ONLY when zero accounts in the tier have reached reliable calibration yet
+    if weekly_pool_value_usd is None:
+        ew_val, eh5_val, ew_ded, eh5_ded, ew_turns = _calibrate_from_samples(
+            scoped_samples,
+            EARLY_CAL_W_DED,
+            EARLY_CAL_W_TURNS,
+            EARLY_CAL_W_COST,
+            EARLY_CAL_H5_DED,
+            EARLY_CAL_H5_TURNS,
+            EARLY_CAL_H5_COST,
+        )
+        if ew_val is not None:
+            calibration_mode = "bootstrap"
+            cal_weekly_ded = ew_ded
+            cal_h5_ded = eh5_ded
+            cal_turns = ew_turns
+            weekly_pool_value_usd = ew_val
+            h5_pool_value_usd = eh5_val
+            if weekly_pool_value_usd and h5_pool_value_usd and h5_pool_value_usd > 0:
+                ratio_5h_to_weekly = weekly_pool_value_usd / h5_pool_value_usd
+        elif pool_samples is not None:
+            fb_ew_val, fb_eh5_val, _, _, _ = _calibrate_from_samples(
+                pool_samples,
+                EARLY_CAL_W_DED,
+                EARLY_CAL_W_TURNS,
+                EARLY_CAL_W_COST,
+                EARLY_CAL_H5_DED,
+                EARLY_CAL_H5_TURNS,
+                EARLY_CAL_H5_COST,
+            )
+            if fb_ew_val is not None:
+                calibration_mode = "tier_fallback"
+                weekly_pool_value_usd = fb_ew_val
+                h5_pool_value_usd = fb_eh5_val
+                if weekly_pool_value_usd and h5_pool_value_usd and h5_pool_value_usd > 0:
+                    ratio_5h_to_weekly = weekly_pool_value_usd / h5_pool_value_usd
+
+    # Finalize window display stats cleanly after calibration value is resolved
+    if calibration_mode == "delta":
         # Keep window_cost_usd / turns aligned to the full selected time window (never shrink to a sub-slice)
         display_cost_usd = max(window_cost_usd, aligned_cost)
         display_weekly_ded = delta_w_total
         display_h5_ded = delta_h5_total
         display_turns = max(turns, aligned_turns)
-        weekly_pool_value_usd = aligned_cost / delta_w_total
-        if delta_h5_total > 1e-5:
-            h5_pool_value_usd = aligned_cost / delta_h5_total
-            ratio_5h_to_weekly = delta_h5_total / delta_w_total
-    else:
-        # Use current-cycle bootstrap (works immediately on Day 0!)
-        if boot_w_ded >= MIN_CAL_W_DED and boot_w_cost >= MIN_CAL_W_COST:
-            weekly_pool_value_usd = boot_w_cost / boot_w_ded
-        if boot_h5_ded >= MIN_CAL_H5_DED and boot_h5_cost >= MIN_CAL_H5_COST:
-            cand_h5 = boot_h5_cost / boot_h5_ded
-            # Guard against extreme ratio distortion from transient pre-deduction holds
-            if weekly_pool_value_usd is None or (
-                MIN_H5_WEEKLY_RATIO <= (weekly_pool_value_usd / cand_h5) <= MAX_H5_WEEKLY_RATIO
-            ):
-                h5_pool_value_usd = cand_h5
-        if h5_pool_value_usd is None and weekly_pool_value_usd is not None:
-            h5_pool_value_usd = weekly_pool_value_usd / 4.0
-
-        if weekly_pool_value_usd and h5_pool_value_usd and h5_pool_value_usd > 0:
-            ratio_5h_to_weekly = weekly_pool_value_usd / h5_pool_value_usd
-
-        if range_key == "current_5h":
-            display_cost_usd = scope_active_h5_cost if scope_active_h5_cost > 0 else window_cost_usd
-            display_turns = scope_active_h5_turns if scope_active_h5_cost > 0 else turns
-            display_h5_ded = scope_active_h5_ded
-            # Never leak whole-week cumulative deduction into current_5h view when 5h burn is 0!
-            if scope_active_h5_cost > 0 and weekly_pool_value_usd and weekly_pool_value_usd > 0:
-                display_weekly_ded = scope_active_h5_cost / weekly_pool_value_usd
-            elif display_h5_ded > 0 and ratio_5h_to_weekly and ratio_5h_to_weekly > 0:
-                display_weekly_ded = display_h5_ded / ratio_5h_to_weekly
-            else:
-                display_weekly_ded = 0.0
-        elif range_key == "current_cycle":
-            if scope_active_w_cost > 0:
-                display_cost_usd = scope_active_w_cost
-                display_turns = scope_active_w_turns
-
-    # Fallback: when filtering to a single Pro account with insufficient calibration spend yet
-    # (e.g. 0 turns or only 1-2 check-in pings), borrow calibrated same-tier Pro baseline from the pool!
-    if weekly_pool_value_usd is None and account_ids is not None:
-        all_ids = [a["id"] for a in all_accounts if a["enabled"]]
-        fb_w_ded = fb_w_cost = fb_h5_ded = fb_h5_cost = 0.0
-        for aid in all_ids:
-            snap = latest_snaps.get(aid)
-            if not snap:
-                continue
-            w_rem, w_rst = snap.get(w_rem_col), snap.get(w_rst_col)
-            if w_rem is not None and is_cycle_active(w_rem, w_rst, now):
-                w_used = max(0.0, 1.0 - float(w_rem))
-                rst_dt = parse_iso(w_rst)
-                if rst_dt and w_used >= MIN_CAL_W_DED:
-                    w_start = (rst_dt - timedelta(days=7, seconds=CYCLE_BOUNDARY_GRACE_SEC)).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    r = db.query_rows(
-                        "SELECT COUNT(*) AS turns, COALESCE(SUM(cost_usd), 0.0) AS cost_usd FROM usage_events "
-                        "WHERE account_id = ? AND pool_group = ? AND ts >= ? AND ts <= ?",
-                        (aid, pool_group, w_start, snap["captured_at"]),
-                    )[0]
-                    if int(r["turns"] or 0) >= MIN_CAL_W_TURNS and float(r["cost_usd"] or 0.0) >= MIN_CAL_W_COST:
-                        fb_w_ded += w_used
-                        fb_w_cost += float(r["cost_usd"])
-            h5_rem, h5_rst = snap.get(h5_rem_col), snap.get(h5_rst_col)
-            if h5_rem is not None and is_cycle_active(h5_rem, h5_rst, now):
-                h5_used = max(0.0, 1.0 - float(h5_rem))
-                rst_dt = parse_iso(h5_rst)
-                if rst_dt and h5_used >= MIN_CAL_H5_DED:
-                    h5_start = (rst_dt - timedelta(hours=5, seconds=CYCLE_BOUNDARY_GRACE_SEC)).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    r = db.query_rows(
-                        "SELECT COUNT(*) AS turns, COALESCE(SUM(cost_usd), 0.0) AS cost_usd FROM usage_events "
-                        "WHERE account_id = ? AND pool_group = ? AND ts >= ? AND ts <= ?",
-                        (aid, pool_group, h5_start, snap["captured_at"]),
-                    )[0]
-                    if int(r["turns"] or 0) >= MIN_CAL_H5_TURNS and float(r["cost_usd"] or 0.0) >= MIN_CAL_H5_COST:
-                        fb_h5_ded += h5_used
-                        fb_h5_cost += float(r["cost_usd"])
-        if fb_w_ded >= MIN_CAL_W_DED and fb_w_cost >= MIN_CAL_W_COST:
-            calibration_mode = "tier_fallback"
-            weekly_pool_value_usd = fb_w_cost / fb_w_ded
-            fb_cand_h5 = (fb_h5_cost / fb_h5_ded) if (fb_h5_ded >= MIN_CAL_H5_DED and fb_h5_cost >= MIN_CAL_H5_COST) else None
-            if fb_cand_h5 and MIN_H5_WEEKLY_RATIO <= (weekly_pool_value_usd / fb_cand_h5) <= MAX_H5_WEEKLY_RATIO:
-                h5_pool_value_usd = fb_cand_h5
-            else:
-                h5_pool_value_usd = weekly_pool_value_usd / 4.0
-            if h5_pool_value_usd and h5_pool_value_usd > 0:
-                ratio_5h_to_weekly = weekly_pool_value_usd / h5_pool_value_usd
-            if range_key == "current_5h":
-                if display_h5_ded > 0 and ratio_5h_to_weekly and ratio_5h_to_weekly > 0:
-                    display_weekly_ded = display_h5_ded / ratio_5h_to_weekly
-                    if display_cost_usd <= 0:
-                        display_cost_usd = display_h5_ded * h5_pool_value_usd
-            elif display_cost_usd <= 0 and display_weekly_ded > 0:
-                display_cost_usd = display_weekly_ded * weekly_pool_value_usd
+    elif range_key == "current_5h":
+        display_cost_usd = scope_active_h5_cost if scope_active_h5_cost > 0 else window_cost_usd
+        display_turns = scope_active_h5_turns if scope_active_h5_cost > 0 else turns
+        display_h5_ded = scope_active_h5_ded
+        # Never leak whole-week cumulative deduction into current_5h view when 5h burn is 0!
+        if scope_active_h5_cost > 0 and weekly_pool_value_usd and weekly_pool_value_usd > 0:
+            display_weekly_ded = scope_active_h5_cost / weekly_pool_value_usd
+        elif display_h5_ded > 0 and ratio_5h_to_weekly and ratio_5h_to_weekly > 0:
+            display_weekly_ded = display_h5_ded / ratio_5h_to_weekly
+            if display_cost_usd <= 0 and h5_pool_value_usd:
+                display_cost_usd = display_h5_ded * h5_pool_value_usd
+        else:
+            display_weekly_ded = 0.0
+    elif range_key == "current_cycle":
+        if scope_active_w_cost > 0:
+            display_cost_usd = scope_active_w_cost
+            display_turns = scope_active_w_turns
+        elif display_cost_usd <= 0 and display_weekly_ded > 0 and weekly_pool_value_usd:
+            display_cost_usd = display_weekly_ded * weekly_pool_value_usd
+    elif display_cost_usd <= 0 and display_weekly_ded > 0 and weekly_pool_value_usd:
+        display_cost_usd = display_weekly_ded * weekly_pool_value_usd
 
     confidence = (
         {"level": "low", "label": "同档 Pro 参考"}

@@ -892,6 +892,133 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
         self.assertEqual(d_p2["kpis"]["baseline_mix"]["source"], "self_3d")
         self.assertAlmostEqual(d_p2["kpis"]["baseline_mix"]["cache_hit_rate_pct"], 80.0, places=1)
 
+    def test_low_burn_calibration_guard_and_switch_grace_attribution(self) -> None:
+        """Verify small-burn accounts borrow reliable pool Pro baseline, Day-0 early bootstrap still works,
+        and manual bind backfills uncommitted turns executed right before clicking bind."""
+        now = datetime.now(timezone.utc)
+        w_rst1 = (now + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        w_rst4 = (now + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        h5_rst4 = (now + timedelta(hours=3, minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t_old = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t_now = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # 1. Day-0 user with ONLY 1 account at 6% weekly burn ($7.20, 12 turns) still gets early bootstrap (~$120)
+        self.db.record_quota_snapshot(
+            "pro-1",
+            {"captured_at": t_now, "gemini_weekly_rem": 0.94, "gemini_weekly_reset": w_rst1, "gemini_5h_rem": 0.90, "gemini_5h_reset": h5_rst4},
+        )
+        self.db.insert_usage_events(
+            "pro-1",
+            [
+                {
+                    "source_key": f"day0:{i}",
+                    "conversation_id": "day0",
+                    "ts": t_old,
+                    "model": "gemini-4-neon",
+                    "model_family": "gemini-4-neon",
+                    "pool_group": "gemini",
+                    "input_tokens": 100_000,
+                    "cache_read_tokens": 1_000_000,
+                    "output_tokens": 10_000,
+                    "cost_usd": 0.60,
+                }
+                for i in range(12)
+            ],
+        )
+        d_day0 = compute_dashboard_analytics(self.db, account_ids=["pro-1"], time_range="current_cycle")
+        self.assertEqual(d_day0["calibration_mode"], "bootstrap")
+        self.assertAlmostEqual(d_day0["kpis"]["weekly_pool_value_usd"], 120.0, places=0)
+
+        # 2. Now make pro-1 a high-confidence calibrated Pro account (90% weekly burn, $108, 120 turns)
+        #    and pro-4 a freshly switched account with noisy 4.5% weekly / 14.7% 5h burn ($2.70, 25 turns -> $60/$18 naive!)
+        self.db.record_quota_snapshot(
+            "pro-1",
+            {"captured_at": t_now, "gemini_weekly_rem": 0.10, "gemini_weekly_reset": w_rst1, "gemini_5h_rem": 0.999, "gemini_5h_reset": h5_rst4},
+        )
+        self.db.insert_usage_events(
+            "pro-1",
+            [
+                {
+                    "source_key": f"p1full:{i}",
+                    "conversation_id": "p1full",
+                    "ts": t_old,
+                    "model": "gemini-4-neon",
+                    "model_family": "gemini-4-neon",
+                    "pool_group": "gemini",
+                    "input_tokens": 50_000,
+                    "cache_read_tokens": 900_000,
+                    "output_tokens": 5_000,
+                    "cost_usd": 0.84,
+                }
+                for i in range(120)
+            ],
+        )
+        self.db.record_quota_snapshot(
+            "pro-4",
+            {"captured_at": t_old, "gemini_weekly_rem": 1.0, "gemini_weekly_reset": w_rst4, "gemini_5h_rem": 1.0, "gemini_5h_reset": h5_rst4},
+        )
+        self.db.record_quota_snapshot(
+            "pro-4",
+            {"captured_at": t_now, "gemini_weekly_rem": 0.955, "gemini_weekly_reset": w_rst4, "gemini_5h_rem": 0.853, "gemini_5h_reset": h5_rst4},
+        )
+        self.db.insert_usage_events(
+            "pro-4",
+            [
+                {
+                    "source_key": f"p4small:{i}",
+                    "conversation_id": "p4small",
+                    "ts": (now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "model": "gemini-4-neon",
+                    "model_family": "gemini-4-neon",
+                    "pool_group": "gemini",
+                    "input_tokens": 20_000,
+                    "cache_read_tokens": 100_000,
+                    "output_tokens": 1_000,
+                    "cost_usd": 0.108,
+                }
+                for i in range(25)
+            ],
+        )
+
+        # pro-4 single view on BOTH current_cycle AND 7d must borrow ~$120/$30 tier_fallback (NOT $60/$18!)
+        for rng in ("current_cycle", "7d", "current_5h"):
+            d_p4 = compute_dashboard_analytics(self.db, account_ids=["pro-4"], time_range=rng)
+            self.assertEqual(d_p4["calibration_mode"], "tier_fallback", msg=f"range={rng}")
+            self.assertGreater(d_p4["kpis"]["weekly_pool_value_usd"], 110.0, msg=f"range={rng}")
+            self.assertGreater(d_p4["kpis"]["h5_pool_value_usd"], 26.0, msg=f"range={rng}")
+
+        # Pool-wide ALL view must NOT let noisy pro-4 (14.7% 5h / $2.70) drag pooled 5h value down to $18!
+        d_all = compute_dashboard_analytics(self.db, account_ids=None, time_range="current_cycle")
+        self.assertGreater(d_all["kpis"]["weekly_pool_value_usd"], 115.0)
+        self.assertGreater(d_all["kpis"]["h5_pool_value_usd"], 28.0)
+
+        # 3. Manual bind grace window: uncommitted turn 9s before clicking bind routes to new account
+        prev_sync = (now - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.db.update_local_host_state({"active_account_id": "pro-1", "last_sync_at": prev_sync, "last_sync_status": "ok"})
+        # Simulate user running /compact 9s before clicking bind to pro-4
+        compact_ts = (now - timedelta(seconds=9)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.db.switch_local_active_account("pro-4", match_method="manual", commit_pending=False)
+        n_ins = self.db.insert_local_usage_events(
+            [
+                {
+                    "source_key": f"compact:{compact_ts}",
+                    "conversation_id": "conv-compact",
+                    "ts": compact_ts,
+                    "model": "gemini-4-neon-xhigh",
+                    "model_family": "gemini-4-neon",
+                    "pool_group": "gemini",
+                    "input_tokens": 430_000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 4_000,
+                    "cost_usd": 1.35,
+                }
+            ],
+            fallback_account_id="pro-4",
+        )
+        self.assertEqual(n_ins, 1)
+        owner = self.db.query_rows("SELECT account_id FROM usage_events WHERE source_key = ?", (f"compact:{compact_ts}",))[0]["account_id"]
+        self.assertEqual(owner, "pro-4")
+
 
 class TestHttpServerEndpoints(unittest.TestCase):
     def setUp(self) -> None:

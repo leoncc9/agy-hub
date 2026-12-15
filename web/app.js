@@ -428,7 +428,7 @@
     const h5Ded = Number(k.window_h5_deduction_pct || 0).toFixed(1).replace(/\.0$/, "");
     const turnsStr = Number(k.window_turns || 0).toLocaleString("en-US");
     const dedPrefix =
-      data.calibration_mode === "bootstrap" && !["current_cycle", "current_5h"].includes(data.time_range)
+      ["bootstrap", "tier_fallback"].includes(data.calibration_mode) && !["current_cycle", "current_5h"].includes(data.time_range)
         ? "当期"
         : "";
     document.getElementById("kpiWindowSub").textContent = `${dedPrefix}周 -${wDed}% · 5h -${h5Ded}% · ${turnsStr} 轮`;
