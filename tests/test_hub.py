@@ -819,6 +819,65 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
         self.assertGreater(d_p3_guard["kpis"]["h5_pool_value_usd"], 20.0)
         self.assertAlmostEqual(d_p3_guard["kpis"]["ratio_5h_to_weekly"], 4.0, places=1)
 
+    def test_pool_baseline_includes_instabox_accounts(self) -> None:
+        """Verify instabox/bot accounts are included in the 3-day pool baseline mix."""
+        now = datetime.now(timezone.utc)
+        ts = (now - timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.db.upsert_account({"id": "pro-1", "transport": "wsl", "enabled": True})
+        self.db.upsert_account({"id": "pro-2", "transport": "instabox", "enabled": True})
+        self.db.upsert_account({"id": "pro-3", "transport": "wsl", "enabled": True})
+
+        # pro-1: 1M tokens at 96% cache hit (960k cache, 40k fresh input)
+        self.db.insert_usage_events(
+            "pro-1",
+            [
+                {
+                    "source_key": f"p1b:{i}",
+                    "conversation_id": "p1b",
+                    "ts": ts,
+                    "model": "gemini-4-neon",
+                    "model_family": "gemini-4-neon",
+                    "pool_group": "gemini",
+                    "input_tokens": 8_000,
+                    "cache_read_tokens": 192_000,
+                    "output_tokens": 0,
+                    "cost_usd": 0.1,
+                }
+                for i in range(5)
+            ],
+        )
+        # pro-2 (instabox): 1M tokens at 80% cache hit (800k cache, 200k fresh input)
+        self.db.insert_usage_events(
+            "pro-2",
+            [
+                {
+                    "source_key": f"p2b:{i}",
+                    "conversation_id": "p2b",
+                    "ts": ts,
+                    "model": "gemini-4-neon",
+                    "model_family": "gemini-4-neon",
+                    "pool_group": "gemini",
+                    "input_tokens": 40_000,
+                    "cache_read_tokens": 160_000,
+                    "output_tokens": 0,
+                    "cost_usd": 0.2,
+                }
+                for i in range(5)
+            ],
+        )
+
+        # Combined pool 3d baseline must blend pro-1 (96%) + pro-2 (80%) = 88.0%
+        d_all = compute_dashboard_analytics(self.db, time_range="7d")
+        bm_all = d_all["kpis"]["baseline_mix"]
+        self.assertEqual(bm_all["source"], "pool_3d")
+        self.assertEqual(bm_all["tokens"], 2_000_000)
+        self.assertAlmostEqual(bm_all["cache_hit_rate_pct"], 88.0, places=1)
+
+        # Dormant pro-3 also falls back to full pool 3d baseline (88.0%, including instabox)
+        d_p3 = compute_dashboard_analytics(self.db, account_ids=["pro-3"], time_range="7d")
+        self.assertEqual(d_p3["kpis"]["baseline_mix"]["source"], "pool_3d")
+        self.assertAlmostEqual(d_p3["kpis"]["baseline_mix"]["cache_hit_rate_pct"], 88.0, places=1)
+
 
 class TestHttpServerEndpoints(unittest.TestCase):
     def setUp(self) -> None:
