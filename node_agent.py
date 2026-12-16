@@ -26,6 +26,9 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+# Disable agy CLI background auto-updater during headless background polling / check-ins
+os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

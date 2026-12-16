@@ -76,18 +76,21 @@ class TestPricingAndParser(unittest.TestCase):
             self.assertTrue(resolved.lower().endswith("wsl.exe"))
             # Verify subprocess actually executes on the isolated Win32 hidden desktop
             probe = (
-                "import ctypes, ctypes.wintypes as wt; "
+                "import ctypes, ctypes.wintypes as wt, os; "
                 "u=ctypes.windll.user32; k=ctypes.windll.kernel32; "
                 "u.GetThreadDesktop.restype=wt.HANDLE; "
                 "u.GetUserObjectInformationW.argtypes=[wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD)]; "
                 "hd=u.GetThreadDesktop(k.GetCurrentThreadId()); "
                 "buf=ctypes.create_unicode_buffer(128); need=wt.DWORD(0); "
                 "u.GetUserObjectInformationW(hd, 2, buf, ctypes.sizeof(buf), ctypes.byref(need)); "
-                "print(buf.value)"
+                "print(buf.value + '|' + os.environ.get('AGY_CLI_DISABLE_AUTO_UPDATE', ''))"
             )
             res = _run_subprocess([sys.executable, "-c", probe], timeout=15)
             self.assertEqual(res.returncode, 0)
-            self.assertEqual(res.stdout.strip(), "AgyHubSilent")
+            self.assertEqual(res.stdout.strip(), "AgyHubSilent|true")
+        import collectors
+        self.assertIn("AGY_CLI_DISABLE_AUTO_UPDATE=true", collectors._linux_agy_prefix("agy"))
+        self.assertIn("AGY_CLI_DISABLE_AUTO_UPDATE=true", collectors._linux_agy_prefix("/usr/local/bin/agy"))
 
     def test_timeout_error_message_and_transcript_graceful_fallback(self) -> None:
         with self.assertRaises(TimeoutError) as cm:

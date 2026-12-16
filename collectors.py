@@ -20,6 +20,11 @@ from db import parse_iso, utc_now_iso
 from pricing import compute_turn_cost_usd
 from win_hidden_exec import run_on_hidden_desktop
 
+# Prevent official `agy` CLI from spawning detached `--bg-updater` -> `agy --version`
+# during silent background quota polling / check-ins (on Windows 11 with Windows Terminal
+# as Default Terminal, that detached grandchild triggers a visible DCOM terminal flash).
+os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+
 if sys.platform == "win32":
     # Ask wsl.exe to emit UTF-8 diagnostic output instead of UTF-16LE with embedded NUL bytes
     os.environ.setdefault("WSL_UTF8", "1")
@@ -540,9 +545,10 @@ def fetch_local_usage(agy_bin: str = "agy", timeout: int = 60) -> dict[str, Any]
 def _linux_agy_prefix(agy_bin: str) -> str:
     """Resolve native Linux agy binary cleanly (never accidentally invoking Windows /mnt/c/.../agy.exe in WSL)."""
     b = (agy_bin or "agy").strip()
+    env_guard = "export AGY_CLI_DISABLE_AUTO_UPDATE=true;"
     if b == "agy":
-        return 'AGY_CMD="$HOME/.local/bin/agy"; [ -x "$AGY_CMD" ] || AGY_CMD="$(PATH=/usr/local/bin:/usr/bin:/bin command -v agy || true)"; [ -n "$AGY_CMD" ] || { echo "Native Linux agy not installed in $HOME/.local/bin/agy" >&2; exit 127; }; "$AGY_CMD"'
-    return f'PATH="$HOME/.local/bin:$HOME/.agy/bin:/usr/local/bin:/usr/bin:/bin"; {shlex.quote(b)}'
+        return f'{env_guard} AGY_CMD="$HOME/.local/bin/agy"; [ -x "$AGY_CMD" ] || AGY_CMD="$(PATH=/usr/local/bin:/usr/bin:/bin command -v agy || true)"; [ -n "$AGY_CMD" ] || {{ echo "Native Linux agy not installed in $HOME/.local/bin/agy" >&2; exit 127; }}; "$AGY_CMD"'
+    return f'{env_guard} PATH="$HOME/.local/bin:$HOME/.agy/bin:/usr/local/bin:/usr/bin:/bin"; {shlex.quote(b)}'
 
 
 def fetch_account_usage(account: dict[str, Any], timeout: int = 60) -> dict[str, Any]:
