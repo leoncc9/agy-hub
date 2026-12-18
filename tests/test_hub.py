@@ -1031,6 +1031,91 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
         owner = self.db.query_rows("SELECT account_id FROM usage_events WHERE source_key = ?", (f"compact:{compact_ts}",))[0]["account_id"]
         self.assertEqual(owner, "pro-4")
 
+    def test_per_account_current_cycle_and_5h_window_isolation(self) -> None:
+        """In `current_cycle` and `current_5h`, every account card and pooled aggregation must use each
+        account's OWN active cycle start rather than sharing `min(cycle_starts)` across the pool."""
+        self.db.upsert_account({"id": "pro-2", "name": "Pro #2", "transport": "wsl", "enabled": True})
+        self.db.upsert_account({"id": "pro-3", "name": "Pro #3", "transport": "wsl", "enabled": True})
+        now = datetime.now(timezone.utc)
+        t_now = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # pro-1: weekly JUST refreshed 5h ago (reset in 6d19h), 5h active started 3h ago (reset in 2h)
+        w1_rst = (now + timedelta(days=6, hours=19)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        h5_1_rst = (now + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.db.record_quota_snapshot(
+            "pro-1",
+            {"captured_at": t_now, "gemini_weekly_rem": 0.91, "gemini_weekly_reset": w1_rst, "gemini_5h_rem": 0.71, "gemini_5h_reset": h5_1_rst},
+        )
+        # pro-2: weekly refreshed 1d ago, 5h is DORMANT (100% untouched!)
+        w2_rst = (now + timedelta(days=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.db.record_quota_snapshot(
+            "pro-2",
+            {"captured_at": t_now, "gemini_weekly_rem": 0.96, "gemini_weekly_reset": w2_rst, "gemini_5h_rem": 1.0, "gemini_5h_reset": (now + timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ")},
+        )
+        # pro-3: older weekly cycle started 6.5 days ago (reset in 12h), 5h started 1h ago
+        w3_rst = (now + timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        h5_3_rst = (now + timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.db.record_quota_snapshot(
+            "pro-3",
+            {"captured_at": t_now, "gemini_weekly_rem": 0.05, "gemini_weekly_reset": w3_rst, "gemini_5h_rem": 0.88, "gemini_5h_reset": h5_3_rst},
+        )
+
+        # Previous-week events on pro-1 ($90) & pro-2 ($60) 3 days ago -> MUST NOT appear in current_cycle!
+        old_3d = (now - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # Previous-5h event on pro-2 ($2.00) 2 hours ago (inside pro-1's active 5h, but pro-2's 5h is dormant!)
+        old_2h = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # Current-cycle & current-5h fresh events
+        cur_1h = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cur_30m = (now - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def _mk(key: str, ts: str, cost: float, inp: int = 10_000, ca: int = 190_000) -> dict:
+            return {
+                "source_key": key,
+                "conversation_id": key,
+                "ts": ts,
+                "model": "gemini-4-neon",
+                "model_family": "gemini-4-neon",
+                "pool_group": "gemini",
+                "input_tokens": inp,
+                "cache_read_tokens": ca,
+                "output_tokens": 1_000,
+                "cost_usd": cost,
+            }
+
+        self.db.insert_usage_events("pro-1", [_mk("p1old", old_3d, 90.0), _mk("p1new", cur_1h, 8.26)])
+        self.db.insert_usage_events("pro-2", [_mk("p2old", old_3d, 60.0), _mk("p2curw", old_2h, 4.31)])
+        self.db.insert_usage_events("pro-3", [_mk("p3curw", old_3d, 110.0), _mk("p3cur5", cur_30m, 2.27)])
+
+        # 1. ALL scope + current_cycle: pro-1 card=$8.26 (NOT $98.26), pro-2 card=$4.31 (NOT $64.31), pro-3 card=$112.27
+        d_all_w = compute_dashboard_analytics(self.db, account_ids=None, time_range="current_cycle")
+        cards_w = {a["id"]: a["range_stats"] for a in d_all_w["accounts"]}
+        self.assertAlmostEqual(cards_w["pro-1"]["cost_usd"], 8.26, places=2)
+        self.assertEqual(cards_w["pro-1"]["turns"], 1)
+        self.assertAlmostEqual(cards_w["pro-2"]["cost_usd"], 4.31, places=2)
+        self.assertEqual(cards_w["pro-2"]["turns"], 1)
+        self.assertAlmostEqual(cards_w["pro-3"]["cost_usd"], 112.27, places=2)
+        self.assertEqual(cards_w["pro-3"]["turns"], 2)
+        # Pooled daily_series / model_breakdown must ALSO exclude pro-1 & pro-2's expired old-week turns!
+        daily_sum = sum(r["cost_usd"] for r in d_all_w["daily_series"])
+        self.assertAlmostEqual(daily_sum, 8.26 + 4.31 + 112.27, places=2)
+
+        # 2. ALL scope + current_5h: dormant pro-2 MUST be $0.00 (0 turns), NOT $4.31!
+        d_all_5h = compute_dashboard_analytics(self.db, account_ids=None, time_range="current_5h")
+        cards_5h = {a["id"]: a["range_stats"] for a in d_all_5h["accounts"]}
+        self.assertAlmostEqual(cards_5h["pro-1"]["cost_usd"], 8.26, places=2)
+        self.assertAlmostEqual(cards_5h["pro-2"]["cost_usd"], 0.0, places=2)
+        self.assertEqual(cards_5h["pro-2"]["turns"], 0)
+        self.assertAlmostEqual(cards_5h["pro-3"]["cost_usd"], 2.27, places=2)
+        self.assertEqual(cards_5h["pro-3"]["turns"], 1)
+        daily_5h_sum = sum(r["cost_usd"] for r in d_all_5h["daily_series"])
+        self.assertAlmostEqual(daily_5h_sum, 8.26 + 2.27, places=2)
+
+        # 3. Single-account scope (pro-1) + current_cycle: sibling card pro-3 STILL keeps its own full weekly $112.27!
+        d_p1_w = compute_dashboard_analytics(self.db, account_ids=["pro-1"], time_range="current_cycle")
+        cards_p1 = {a["id"]: a["range_stats"] for a in d_p1_w["accounts"]}
+        self.assertAlmostEqual(cards_p1["pro-1"]["cost_usd"], 8.26, places=2)
+        self.assertAlmostEqual(cards_p1["pro-3"]["cost_usd"], 112.27, places=2)
+
 
 class TestHttpServerEndpoints(unittest.TestCase):
     def setUp(self) -> None:

@@ -87,39 +87,49 @@ def compute_dashboard_analytics(
     h5_rem_col = f"{h5_pool_col}_rem"
     h5_rst_col = f"{h5_pool_col}_reset"
 
-    # ---- 1. Aggregate Usage Events across selected range (for cache structure & total window stats) ----
-    ph = _placeholders(len(scoped_ids))
-    ev_params: list[Any] = [*scoped_ids, pool_group]
-    ev_where = f"account_id IN ({ph}) AND pool_group = ?"
-    if range_key == "current_5h":
-        cycle_starts_5h: list[str] = []
-        for aid in scoped_ids:
-            snap = latest_snaps.get(aid)
+    def _account_window_start_iso(snap: dict[str, Any] | None) -> str | None:
+        """Return UTC ISO lower bound for an account under the selected time_range.
+
+        For `current_cycle` and `current_5h`, every account MUST use its own active
+        reset window rather than a shared pool minimum; returns None when the account's
+        current cycle is dormant/untouched (100%) or expired (0 spend in current cycle).
+        Returns "" for unbounded `all` range.
+        """
+        if range_key == "current_5h":
             if snap and is_cycle_active(snap.get(h5_rem_col), snap.get(h5_rst_col), now):
                 rst_dt = parse_iso(snap.get(h5_rst_col))
                 if rst_dt:
-                    cycle_starts_5h.append((rst_dt - timedelta(hours=5, seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ"))
-        if cycle_starts_5h:
-            range_start_iso = min(cycle_starts_5h)
-        else:
-            range_start_iso = (now - timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    elif range_key == "current_cycle":
-        # Compute earliest active weekly cycle start among scoped accounts
-        cycle_starts: list[str] = []
-        for aid in scoped_ids:
-            snap = latest_snaps.get(aid)
-            if snap and is_reset_active(snap.get(w_rst_col), now):
+                    return (rst_dt - timedelta(hours=5, seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            return None
+        if range_key == "current_cycle":
+            if snap and is_cycle_active(snap.get(w_rem_col), snap.get(w_rst_col), now):
                 rst_dt = parse_iso(snap.get(w_rst_col))
                 if rst_dt:
-                    cycle_starts.append((rst_dt - timedelta(days=7, seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ"))
-        if cycle_starts:
-            range_start_iso = min(cycle_starts)
-        else:
-            range_start_iso = (now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    return (rst_dt - timedelta(days=7, seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            return None
+        return range_start_iso
 
-    if range_start_iso:
-        ev_where += " AND ts >= ?"
-        ev_params.append(range_start_iso)
+    # ---- 1. Aggregate Usage Events across selected range (for cache structure & total window stats) ----
+    if range_key in ("current_5h", "current_cycle"):
+        per_acc_clauses: list[str] = []
+        ev_params: list[Any] = [pool_group]
+        for aid in scoped_ids:
+            acc_start = _account_window_start_iso(latest_snaps.get(aid))
+            if acc_start is not None:
+                per_acc_clauses.append("(account_id = ? AND ts >= ?)")
+                ev_params.extend([aid, acc_start])
+        if per_acc_clauses:
+            ev_where = f"pool_group = ? AND ({' OR '.join(per_acc_clauses)})"
+        else:
+            ev_where = "1 = 0"
+            ev_params = []
+    else:
+        ph = _placeholders(len(scoped_ids))
+        ev_params = [*scoped_ids, pool_group]
+        ev_where = f"account_id IN ({ph}) AND pool_group = ?"
+        if range_start_iso:
+            ev_where += " AND ts >= ?"
+            ev_params.append(range_start_iso)
 
     agg_rows = db.query_rows(
         f"""
@@ -266,37 +276,39 @@ def compute_dashboard_analytics(
     cal_ids = [r["account_id"] for r in ev_acc_rows] or scoped_ids
 
     # Mode A: Per-account continuous multi-snapshot deltas (refund-aware net sum, aligned per account!)
+    # Only applicable to rolling/all windows (`24h`/`7d`/`30d`/`all`); active-cycle views use Mode B.
     acc_w_deltas: dict[str, dict[str, Any]] = {}
     acc_h5_deltas: dict[str, dict[str, Any]] = {}
-    for aid in cal_ids:
-        d_where = "account_id = ? AND pool = ?"
-        w_dp: list[Any] = [aid, weekly_pool_col]
-        h_dp: list[Any] = [aid, h5_pool_col]
-        if range_start_iso:
-            d_where += " AND to_ts >= ?"
-            w_dp.append(range_start_iso)
-            h_dp.append(range_start_iso)
-        rw = db.query_rows(
-            f"""
-            SELECT COALESCE(SUM(delta_fraction), 0.0) AS total_delta,
-                   MIN(from_ts) AS min_ts, MAX(to_ts) AS max_ts, COUNT(*) AS cnt
-            FROM quota_deltas WHERE {d_where}
-            """,
-            tuple(w_dp),
-        )[0]
-        rh = db.query_rows(
-            f"""
-            SELECT COALESCE(SUM(delta_fraction), 0.0) AS total_delta,
-                   MIN(from_ts) AS min_ts, MAX(to_ts) AS max_ts, COUNT(*) AS cnt
-            FROM quota_deltas WHERE {d_where}
-            """,
-            tuple(h_dp),
-        )[0]
-        # Ignore tiny <0.2% check-in ping deltas so they don't inject noise into $/100% calibration
-        if float(rw["total_delta"] or 0.0) >= 0.002 and rw["min_ts"] and rw["max_ts"]:
-            acc_w_deltas[aid] = rw
-        if float(rh["total_delta"] or 0.0) >= 0.002 and rh["min_ts"] and rh["max_ts"]:
-            acc_h5_deltas[aid] = rh
+    if range_key not in ("current_cycle", "current_5h"):
+        for aid in cal_ids:
+            d_where = "account_id = ? AND pool = ?"
+            w_dp: list[Any] = [aid, weekly_pool_col]
+            h_dp: list[Any] = [aid, h5_pool_col]
+            if range_start_iso:
+                d_where += " AND to_ts >= ?"
+                w_dp.append(range_start_iso)
+                h_dp.append(range_start_iso)
+            rw = db.query_rows(
+                f"""
+                SELECT COALESCE(SUM(delta_fraction), 0.0) AS total_delta,
+                       MIN(from_ts) AS min_ts, MAX(to_ts) AS max_ts, COUNT(*) AS cnt
+                FROM quota_deltas WHERE {d_where}
+                """,
+                tuple(w_dp),
+            )[0]
+            rh = db.query_rows(
+                f"""
+                SELECT COALESCE(SUM(delta_fraction), 0.0) AS total_delta,
+                       MIN(from_ts) AS min_ts, MAX(to_ts) AS max_ts, COUNT(*) AS cnt
+                FROM quota_deltas WHERE {d_where}
+                """,
+                tuple(h_dp),
+            )[0]
+            # Ignore tiny <0.2% check-in ping deltas so they don't inject noise into $/100% calibration
+            if float(rw["total_delta"] or 0.0) >= 0.002 and rw["min_ts"] and rw["max_ts"]:
+                acc_w_deltas[aid] = rw
+            if float(rh["total_delta"] or 0.0) >= 0.002 and rh["min_ts"] and rh["max_ts"]:
+                acc_h5_deltas[aid] = rh
 
     delta_w_total = 0.0
     delta_h5_total = 0.0
@@ -764,21 +776,25 @@ def compute_dashboard_analytics(
         elif acc["enabled"]:
             checkin_state = "pending_sync"
 
-        # Account's own token spend in selected range
-        acc_ev_where = "account_id = ? AND pool_group = ?"
-        acc_ev_params: list[Any] = [aid, pool_group]
-        if range_start_iso:
-            acc_ev_where += " AND ts >= ?"
-            acc_ev_params.append(range_start_iso)
-        acc_ev = db.query_rows(
-            f"""
-            SELECT COUNT(*) AS turns,
-                   COALESCE(SUM(input_tokens + cache_read_tokens + output_tokens), 0) AS total_tokens,
-                   COALESCE(SUM(cost_usd), 0.0) AS cost_usd
-            FROM usage_events WHERE {acc_ev_where}
-            """,
-            tuple(acc_ev_params),
-        )[0]
+        # Account's own token spend in selected range (strictly per-account active cycle for current_cycle/current_5h)
+        acc_start = _account_window_start_iso(snap)
+        if acc_start is None:
+            acc_ev = {"turns": 0, "total_tokens": 0, "cost_usd": 0.0}
+        else:
+            acc_ev_where = "account_id = ? AND pool_group = ?"
+            acc_ev_params: list[Any] = [aid, pool_group]
+            if acc_start:
+                acc_ev_where += " AND ts >= ?"
+                acc_ev_params.append(acc_start)
+            acc_ev = db.query_rows(
+                f"""
+                SELECT COUNT(*) AS turns,
+                       COALESCE(SUM(input_tokens + cache_read_tokens + output_tokens), 0) AS total_tokens,
+                       COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+                FROM usage_events WHERE {acc_ev_where}
+                """,
+                tuple(acc_ev_params),
+            )[0]
 
         last_log = db.get_last_checkin_log(aid, "gemini")
         enriched_accounts.append(
