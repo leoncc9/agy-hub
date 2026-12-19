@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,11 +31,25 @@ DEFAULT_PRICING_RULES: dict[str, dict[str, Any]] = {
             }
         ],
     },
+    "gemini-helium": {
+        "display_name": "Gemini Helium",
+        "pool_group": "gemini",
+        "show_in_capacity_table": True,
+        "order": 2,
+        "tiers": [
+            {
+                "effective_from": "2020-01-01T00:00:00Z",
+                "input_per_1m": 1.50,
+                "output_per_1m": 7.50,
+                "cache_read_per_1m": 0.075,
+            }
+        ],
+    },
     "gemini-4-neon": {
         "display_name": "Gemini 4 Neon",
         "pool_group": "gemini",
         "show_in_capacity_table": True,
-        "order": 2,
+        "order": 3,
         "tiers": [
             {
                 "effective_from": "2020-01-01T00:00:00Z",
@@ -48,7 +63,7 @@ DEFAULT_PRICING_RULES: dict[str, dict[str, Any]] = {
         "display_name": "Gemini 4 Carbon",
         "pool_group": "gemini",
         "show_in_capacity_table": True,
-        "order": 3,
+        "order": 4,
         "tiers": [
             {
                 "effective_from": "2020-01-01T00:00:00Z",
@@ -68,7 +83,7 @@ DEFAULT_PRICING_RULES: dict[str, dict[str, Any]] = {
         "display_name": "Gemini 4 Argon",
         "pool_group": "gemini",
         "show_in_capacity_table": False,
-        "order": 4,
+        "order": 5,
         "tiers": [
             {
                 "effective_from": "2020-01-01T00:00:00Z",
@@ -144,6 +159,8 @@ def normalize_model_family(raw_model: str | None) -> tuple[str, str]:
     if "gpt" in m or "o1" in m or "o3" in m:
         return ("claude-sonnet-5-5", "3p")
 
+    if "helium" in m:
+        return ("gemini-helium", "gemini")
     if "hydrogen" in m or "flash" in m:
         return ("gemini-4-hydrogen", "gemini")
     if "neon" in m:
@@ -178,6 +195,39 @@ def get_rate_for_timestamp(
         output_per_1m=float(chosen["output_per_1m"]),
         cache_read_per_1m=float(chosen["cache_read_per_1m"]),
     )
+
+
+def merge_default_pricing_rules(
+    stored_rules: dict[str, Any] | None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Merge newly added built-in model families into stored pricing_rules without clobbering user edits.
+
+    Returns `(merged_rules, added_family_keys)`.
+    """
+    if not isinstance(stored_rules, dict) or not stored_rules:
+        return copy.deepcopy(DEFAULT_PRICING_RULES), list(DEFAULT_PRICING_RULES.keys())
+
+    merged = copy.deepcopy(stored_rules)
+    added: list[str] = []
+    for fam_key, fam_def in DEFAULT_PRICING_RULES.items():
+        if fam_key not in merged:
+            merged[fam_key] = copy.deepcopy(fam_def)
+            added.append(fam_key)
+
+    # When migrating a pre-Helium DB (where hydrogen=1, neon=2, carbon=3, argon=4),
+    # shift untouched legacy orders so Gemini Helium sits cleanly between Hydrogen and Neon.
+    if "gemini-helium" in added:
+        legacy_shifts = (
+            ("gemini-4-neon", 2, 3),
+            ("gemini-4-carbon", 3, 4),
+            ("gemini-4-argon", 4, 5),
+        )
+        for fam_key, old_ord, new_ord in legacy_shifts:
+            entry = merged.get(fam_key)
+            if isinstance(entry, dict) and entry.get("order") == old_ord:
+                entry["order"] = new_ord
+
+    return merged, added
 
 
 def compute_turn_cost_usd(

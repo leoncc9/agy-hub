@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from pricing import DEFAULT_PRICING_RULES
+from pricing import DEFAULT_PRICING_RULES, compute_turn_cost_usd, merge_default_pricing_rules, normalize_model_family
 
 
 def utc_now_iso() -> str:
@@ -262,6 +262,43 @@ class Database:
                 "INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)",
                 ("hub_api_token", json.dumps(secrets.token_urlsafe(24))),
             )
+
+            # Merge any newly added built-in model families (e.g. gemini-helium) into existing DBs
+            # without overwriting user-edited pricing rules, and re-attribute matching past turns.
+            pr_row = conn.execute("SELECT value FROM settings WHERE key = 'pricing_rules'").fetchone()
+            if pr_row:
+                try:
+                    stored_pr = json.loads(pr_row["value"])
+                except json.JSONDecodeError:
+                    stored_pr = None
+                merged_pr, added_fams = merge_default_pricing_rules(stored_pr)
+                if added_fams:
+                    conn.execute(
+                        "UPDATE settings SET value = ? WHERE key = 'pricing_rules'",
+                        (json.dumps(merged_pr, ensure_ascii=False),),
+                    )
+                    added_set = set(added_fams)
+                    ev_rows = conn.execute(
+                        "SELECT id, model, model_family, ts, input_tokens, cache_read_tokens, output_tokens FROM usage_events"
+                    ).fetchall()
+                    reclass_updates = []
+                    for r in ev_rows:
+                        new_fam, _ = normalize_model_family(r["model"])
+                        if new_fam in added_set and new_fam != r["model_family"]:
+                            fam, grp, cost = compute_turn_cost_usd(
+                                r["model"],
+                                r["ts"],
+                                r["input_tokens"],
+                                r["cache_read_tokens"],
+                                r["output_tokens"],
+                                merged_pr,
+                            )
+                            reclass_updates.append((fam, grp, cost, r["id"]))
+                    if reclass_updates:
+                        conn.executemany(
+                            "UPDATE usage_events SET model_family=?, pool_group=?, cost_usd=? WHERE id=?",
+                            reclass_updates,
+                        )
 
             count = conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]
             if count == 0:

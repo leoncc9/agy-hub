@@ -48,6 +48,75 @@ class TestPricingAndParser(unittest.TestCase):
         self.assertAlmostEqual(c1, 2.00, places=4)
         self.assertAlmostEqual(c2, 4.00, places=4)
 
+    def test_gemini_helium_pricing_and_legacy_db_migration(self) -> None:
+        # 1. Direct normalization & official Gemini Helium pricing ($1.50 in / $7.50 out / $0.075 cache)
+        fam, grp, cost = compute_turn_cost_usd("gemini-helium-xhigh", "2026-12-19T12:00:00Z", 1_000_000, 1_000_000, 1_000_000)
+        self.assertEqual((fam, grp), ("gemini-helium", "gemini"))
+        self.assertAlmostEqual(cost, 1.50 + 7.50 + 0.075, places=4)
+
+        # 2. Legacy DB without gemini-helium in stored pricing_rules auto-migrates & reclassifies past turns
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "legacy.db"
+            db1 = Database(db_path)
+            legacy_rules = {
+                "gemini-4-hydrogen": {
+                    "display_name": "Gemini 4 Hydrogen",
+                    "pool_group": "gemini",
+                    "show_in_capacity_table": True,
+                    "order": 1,
+                    "tiers": [{"effective_from": "2020-01-01T00:00:00Z", "input_per_1m": 1.50, "output_per_1m": 7.50, "cache_read_per_1m": 0.075}],
+                },
+                "gemini-4-neon": {
+                    "display_name": "Custom Neon Name",
+                    "pool_group": "gemini",
+                    "show_in_capacity_table": True,
+                    "order": 2,
+                    "tiers": [{"effective_from": "2020-01-01T00:00:00Z", "input_per_1m": 3.00, "output_per_1m": 15.00, "cache_read_per_1m": 0.15}],
+                },
+                "gemini-4-carbon": {
+                    "display_name": "Gemini 4 Carbon",
+                    "pool_group": "gemini",
+                    "show_in_capacity_table": True,
+                    "order": 3,
+                    "tiers": [{"effective_from": "2026-12-01T00:00:00Z", "input_per_1m": 4.00, "output_per_1m": 20.00, "cache_read_per_1m": 0.20}],
+                },
+            }
+            db1.set_settings({"pricing_rules": legacy_rules})
+            # Insert a previously misclassified helium event billed at Neon rates ($0.0793)
+            db1.insert_usage_events(
+                "pro-1",
+                [
+                    {
+                        "source_key": "helium-legacy:1",
+                        "conversation_id": "helium-legacy",
+                        "ts": "2026-12-19T12:00:00Z",
+                        "model": "gemini-helium-xhigh",
+                        "model_family": "gemini-4-neon",
+                        "pool_group": "gemini",
+                        "input_tokens": 20_000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 1_286,
+                        "cost_usd": 0.07929,
+                    }
+                ],
+            )
+            # Re-open Database -> triggers automatic idempotent migration
+            db2 = Database(db_path)
+            pr = db2.get_setting("pricing_rules")
+            self.assertIn("gemini-helium", pr)
+            self.assertEqual(pr["gemini-4-neon"]["display_name"], "Custom Neon Name")
+            self.assertEqual(pr["gemini-helium"]["order"], 2)
+            self.assertEqual(pr["gemini-4-neon"]["order"], 3)
+            self.assertEqual(pr["gemini-4-carbon"]["order"], 4)
+
+            ev = db2.query_rows("SELECT model_family, cost_usd FROM usage_events WHERE source_key = 'helium-legacy:1'")[0]
+            self.assertEqual(ev["model_family"], "gemini-helium")
+            self.assertAlmostEqual(ev["cost_usd"], (20_000 * 1.50 + 1_286 * 7.50) / 1_000_000.0, places=5)
+
+            dash = compute_dashboard_analytics(db2, time_range="7d")
+            fams = [r["family"] for r in dash["capacity_table"]]
+            self.assertEqual(fams[:4], ["gemini-4-hydrogen", "gemini-helium", "gemini-4-neon", "gemini-4-carbon"])
+
     def test_instabox_remote_wrapper(self) -> None:
         cmd = _build_remote_wrapper(
             "instabox",
