@@ -156,6 +156,10 @@ if sys.platform == "win32":
         wt.HANDLE, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD), ctypes.c_void_p
     ]
     _kernel32.ReadFile.restype = wt.BOOL
+    _kernel32.WriteFile.argtypes = [
+        wt.HANDLE, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD), ctypes.c_void_p
+    ]
+    _kernel32.WriteFile.restype = wt.BOOL
     _kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
     _kernel32.WaitForSingleObject.restype = wt.DWORD
     _kernel32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
@@ -336,3 +340,228 @@ def run_on_hidden_desktop(
     stdout_text = b"".join(out_chunks).decode("utf-8", errors="replace")
     stderr_text = b"".join(err_chunks).decode("utf-8", errors="replace")
     return subprocess.CompletedProcess(cmd, int(rc.value), stdout_text, stderr_text)
+
+
+class HiddenProcess:
+    """Long-lived child process on `WinSta0\\AgyHubSilent` with raw binary stdin/stdout/stderr pipes.
+
+    Attached to a Job Object with KILL_ON_JOB_CLOSE so the child tree terminates automatically
+    when closed or if the parent exits unexpectedly.
+    """
+
+    def __init__(
+        self,
+        h_process: int,
+        h_thread: int,
+        h_job: int,
+        in_w: int,
+        out_r: int,
+        err_r: int,
+    ) -> None:
+        self._h_process = int(h_process)
+        self._h_thread = int(h_thread)
+        self._h_job = int(h_job)
+        self._in_w = int(in_w)
+        self._out_r = int(out_r)
+        self._err_r = int(err_r)
+        self._in_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._terminated = False
+
+    def is_alive(self) -> bool:
+        with self._state_lock:
+            hp = self._h_process
+            if not hp or self._terminated:
+                return False
+            return _kernel32.WaitForSingleObject(wt.HANDLE(hp), 0) == _WAIT_TIMEOUT
+
+    def write_stdin(self, data: bytes) -> bool:
+        if not data:
+            return True
+        with self._in_lock:
+            hw = self._in_w
+            if not hw:
+                return False
+            view = memoryview(data)
+            written = wt.DWORD(0)
+            while len(view) > 0:
+                chunk = bytes(view[:65536])
+                ok = _kernel32.WriteFile(wt.HANDLE(hw), chunk, len(chunk), ctypes.byref(written), None)
+                if not ok or written.value == 0:
+                    return False
+                view = view[written.value :]
+            return True
+
+    def close_stdin(self) -> None:
+        with self._in_lock:
+            hw = self._in_w
+            if hw:
+                self._in_w = 0
+                try:
+                    _kernel32.CloseHandle(wt.HANDLE(hw))
+                except Exception:
+                    pass
+
+    def read_stdout(self, size: int = 65536) -> bytes:
+        hr = self._out_r
+        if not hr:
+            return b""
+        buf = ctypes.create_string_buffer(max(1, size))
+        n = wt.DWORD(0)
+        ok = _kernel32.ReadFile(wt.HANDLE(hr), buf, len(buf), ctypes.byref(n), None)
+        if not ok or n.value == 0:
+            return b""
+        return buf.raw[: n.value]
+
+    def close_stdout(self) -> None:
+        hr = self._out_r
+        if hr:
+            self._out_r = 0
+            try:
+                _kernel32.CloseHandle(wt.HANDLE(hr))
+            except Exception:
+                pass
+
+    def read_stderr(self, size: int = 4096) -> bytes:
+        hr = self._err_r
+        if not hr:
+            return b""
+        buf = ctypes.create_string_buffer(max(1, size))
+        n = wt.DWORD(0)
+        ok = _kernel32.ReadFile(wt.HANDLE(hr), buf, len(buf), ctypes.byref(n), None)
+        if not ok or n.value == 0:
+            return b""
+        return buf.raw[: n.value]
+
+    def close_stderr(self) -> None:
+        hr = self._err_r
+        if hr:
+            self._err_r = 0
+            try:
+                _kernel32.CloseHandle(wt.HANDLE(hr))
+            except Exception:
+                pass
+
+    def terminate(self, grace_ms: int = 400) -> None:
+        """Request graceful exit via stdin EOF, then force-terminate the Job tree."""
+        self.close_stdin()
+        with self._state_lock:
+            if self._terminated:
+                return
+            self._terminated = True
+            hp = self._h_process
+            ht = self._h_thread
+            hj = self._h_job
+            self._h_process = 0
+            self._h_thread = 0
+            self._h_job = 0
+        if hp and grace_ms > 0:
+            _kernel32.WaitForSingleObject(wt.HANDLE(hp), int(grace_ms))
+        if hj:
+            try:
+                _kernel32.TerminateJobObject(wt.HANDLE(hj), 0)
+            except Exception:
+                pass
+            try:
+                _kernel32.CloseHandle(wt.HANDLE(hj))
+            except Exception:
+                pass
+        elif hp:
+            try:
+                _kernel32.TerminateProcess(wt.HANDLE(hp), 0)
+            except Exception:
+                pass
+        if ht:
+            try:
+                _kernel32.CloseHandle(wt.HANDLE(ht))
+            except Exception:
+                pass
+        if hp:
+            try:
+                _kernel32.CloseHandle(wt.HANDLE(hp))
+            except Exception:
+                pass
+
+
+def spawn_on_hidden_desktop(cmd: list[str]) -> HiddenProcess | None:
+    """Spawn a streaming child process on `WinSta0\\AgyHubSilent`, or None if unavailable."""
+    if sys.platform != "win32" or not _ensure_hidden_desktop():
+        return None
+
+    sa = _SECURITY_ATTRIBUTES(ctypes.sizeof(_SECURITY_ATTRIBUTES), None, True)
+    in_r, in_w = wt.HANDLE(), wt.HANDLE()
+    out_r, out_w = wt.HANDLE(), wt.HANDLE()
+    err_r, err_w = wt.HANDLE(), wt.HANDLE()
+
+    if not _kernel32.CreatePipe(ctypes.byref(in_r), ctypes.byref(in_w), ctypes.byref(sa), 0):
+        return None
+    if not _kernel32.CreatePipe(ctypes.byref(out_r), ctypes.byref(out_w), ctypes.byref(sa), 0):
+        _kernel32.CloseHandle(in_r)
+        _kernel32.CloseHandle(in_w)
+        return None
+    if not _kernel32.CreatePipe(ctypes.byref(err_r), ctypes.byref(err_w), ctypes.byref(sa), 0):
+        _kernel32.CloseHandle(in_r)
+        _kernel32.CloseHandle(in_w)
+        _kernel32.CloseHandle(out_r)
+        _kernel32.CloseHandle(out_w)
+        return None
+
+    # Parent ends must NOT be inherited by child processes
+    _kernel32.SetHandleInformation(in_w, _HANDLE_FLAG_INHERIT, 0)
+    _kernel32.SetHandleInformation(out_r, _HANDLE_FLAG_INHERIT, 0)
+    _kernel32.SetHandleInformation(err_r, _HANDLE_FLAG_INHERIT, 0)
+
+    si = _STARTUPINFOW()
+    si.cb = ctypes.sizeof(_STARTUPINFOW)
+    si.lpDesktop = HIDDEN_DESKTOP_QUALIFIED
+    si.dwFlags = _STARTF_USESHOWWINDOW | _STARTF_USESTDHANDLES
+    si.wShowWindow = _SW_HIDE
+    si.hStdInput = in_r
+    si.hStdOutput = out_w
+    si.hStdError = err_w
+    pi = _PROCESS_INFORMATION()
+
+    cmdline_buf = ctypes.create_unicode_buffer(subprocess.list2cmdline(cmd))
+    ok = _kernel32.CreateProcessW(
+        None,
+        cmdline_buf,
+        None,
+        None,
+        True,
+        _CREATE_NO_WINDOW | _CREATE_SUSPENDED,
+        None,
+        None,
+        ctypes.byref(si),
+        ctypes.byref(pi),
+    )
+
+    _kernel32.CloseHandle(in_r)
+    _kernel32.CloseHandle(out_w)
+    _kernel32.CloseHandle(err_w)
+
+    if not ok:
+        _kernel32.CloseHandle(in_w)
+        _kernel32.CloseHandle(out_r)
+        _kernel32.CloseHandle(err_r)
+        return None
+
+    h_job = _kernel32.CreateJobObjectW(None, None)
+    if h_job:
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        _kernel32.SetInformationJobObject(
+            h_job, _JOB_OBJECT_EXTENDED_LIMIT_INFO, ctypes.byref(info), ctypes.sizeof(info)
+        )
+        if not _kernel32.AssignProcessToJobObject(h_job, pi.hProcess):
+            _kernel32.CloseHandle(h_job)
+            h_job = 0
+
+    _kernel32.ResumeThread(pi.hThread)
+    return HiddenProcess(
+        h_process=int(pi.hProcess or 0),
+        h_thread=int(pi.hThread or 0),
+        h_job=int(h_job or 0),
+        in_w=int(in_w.value or 0),
+        out_r=int(out_r.value or 0),
+        err_r=int(err_r.value or 0),
+    )

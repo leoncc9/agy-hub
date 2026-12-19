@@ -316,7 +316,11 @@ class TestPricingAndParser(unittest.TestCase):
             "transport": "wsl",
             "transport_config": {"wsl_distro": "Ubuntu-24.04", "wsl_user": "demo", "agy_bin": "/usr/local/bin/agy"},
         }
-        with patch.object(collectors, "_run_subprocess", side_effect=fake_run), patch.object(collectors.time, "sleep"):
+        with (
+            patch.object(collectors, "_wsl_proxy_env_prefix", return_value=""),
+            patch.object(collectors, "_run_subprocess", side_effect=fake_run),
+            patch.object(collectors.time, "sleep"),
+        ):
             snap = collectors.fetch_account_usage(acc)
         self.assertEqual(len(calls), 2)
         self.assertAlmostEqual(snap["gemini_weekly_rem"], 0.99, places=4)
@@ -328,10 +332,146 @@ class TestPricingAndParser(unittest.TestCase):
             auth_calls.append(cmd)
             return subprocess.CompletedProcess(cmd, 1, "", "Error: Please sign in to view account usage.")
 
-        with patch.object(collectors, "_run_subprocess", side_effect=fake_auth_fail), patch.object(collectors.time, "sleep"):
+        with (
+            patch.object(collectors, "_wsl_proxy_env_prefix", return_value=""),
+            patch.object(collectors, "_run_subprocess", side_effect=fake_auth_fail),
+            patch.object(collectors.time, "sleep"),
+        ):
             with self.assertRaises(RuntimeError):
                 collectors.fetch_account_usage(acc)
         self.assertEqual(len(auth_calls), 1)
+
+    def test_wsl_proxy_bridge_parsing_injection_and_recovery(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+        import collectors
+        import wsl_proxy_bridge
+
+        # 1. Windows WinINet ProxyServer & URL parsing
+        self.assertEqual(wsl_proxy_bridge.parse_windows_proxy_server("127.0.0.1:7897"), ("http", "127.0.0.1", 7897))
+        self.assertEqual(wsl_proxy_bridge.parse_windows_proxy_server("http://127.0.0.1:7890"), ("http", "127.0.0.1", 7890))
+        self.assertEqual(wsl_proxy_bridge.parse_windows_proxy_server("https://127.0.0.1:7890"), ("http", "127.0.0.1", 7890))
+        self.assertEqual(
+            wsl_proxy_bridge.parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7897;socks=127.0.0.1:7898"),
+            ("http", "127.0.0.1", 7897),
+        )
+        self.assertEqual(
+            wsl_proxy_bridge.parse_windows_proxy_server("socks=127.0.0.1:10808"),
+            ("socks5h", "127.0.0.1", 10808),
+        )
+        self.assertEqual(
+            wsl_proxy_bridge.parse_windows_proxy_server("socks5://127.0.0.1:10808"),
+            ("socks5h", "127.0.0.1", 10808),
+        )
+        self.assertIsNone(wsl_proxy_bridge.parse_windows_proxy_server(""))
+        self.assertIsNone(wsl_proxy_bridge.parse_windows_proxy_server("127.0.0.1:99999"))
+        self.assertIsNone(wsl_proxy_bridge.parse_windows_proxy_server("not-a-proxy"))
+
+        # 2. Proxy env prefix formatting & opt-out
+        with patch.object(collectors, "get_wsl_proxy_url", return_value="http://127.0.0.1:41234"):
+            if sys.platform == "win32":
+                prefix = collectors._wsl_proxy_env_prefix({"wsl_distro": "Ubuntu-24.04"})
+                self.assertIn("HTTP_PROXY=http://127.0.0.1:41234", prefix)
+                self.assertIn("HTTPS_PROXY=http://127.0.0.1:41234", prefix)
+                self.assertIn("NO_PROXY='localhost,127.0.0.1,::1'", prefix)
+                self.assertEqual(
+                    collectors._wsl_proxy_env_prefix({"wsl_distro": "Ubuntu-24.04", "disable_proxy_bridge": True}),
+                    "",
+                )
+
+        # 3. Dead-bridge recovery rebuilds remote command with a fresh bridge port & succeeds
+        ok_stdout = json.dumps(
+            {
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini Models",
+                                "buckets": [
+                                    {"id": "gemini-weekly", "remaining_fraction": 0.88, "reset_time": "2026-12-26T00:00:00Z"},
+                                    {"id": "gemini-5h", "remaining_fraction": 0.95, "reset_time": "2026-12-20T05:00:00Z"},
+                                ],
+                            }
+                        ]
+                    },
+                }
+            }
+        )
+        seen_cmds: list[list[str]] = []
+        invalidated: list[str] = []
+        urls = iter(["http://127.0.0.1:40001", "http://127.0.0.1:40002"])
+
+        def fake_run(cmd, timeout=60):
+            seen_cmds.append(cmd)
+            if len(seen_cmds) == 1:
+                return subprocess.CompletedProcess(
+                    cmd, 1, "", 'Post "https://oauth2.googleapis.com/token": proxyconnect tcp: dial tcp 127.0.0.1:40001: connect: connection refused'
+                )
+            return subprocess.CompletedProcess(cmd, 0, ok_stdout, "")
+
+        acc = {
+            "id": "pro-3",
+            "transport": "wsl",
+            "transport_config": {"wsl_distro": "Ubuntu-24.04", "wsl_user": "demo", "agy_bin": "/usr/local/bin/agy"},
+        }
+        with (
+            patch.object(collectors.sys, "platform", "win32"),
+            patch.object(collectors, "get_wsl_proxy_url", side_effect=lambda distro="": next(urls)),
+            patch.object(collectors, "invalidate_wsl_proxy_bridge", side_effect=lambda distro="": invalidated.append(distro)),
+            patch.object(collectors, "is_wsl_proxy_bridge_alive", return_value=True),
+            patch.object(collectors, "_run_subprocess", side_effect=fake_run),
+        ):
+            snap = collectors.fetch_account_usage(acc)
+        self.assertEqual(len(seen_cmds), 2)
+        self.assertEqual(invalidated, ["Ubuntu-24.04"])
+        self.assertIn("127.0.0.1:40001", seen_cmds[0][-1])
+        self.assertIn("127.0.0.1:40002", seen_cmds[1][-1])
+        self.assertAlmostEqual(snap["gemini_weekly_rem"], 0.88, places=4)
+
+        # 4. Non-WSL transport (instabox) must NOT inject WSL loopback proxy into remote sandbox
+        ib_cmds: list[list[str]] = []
+
+        def fake_ib_run(cmd, timeout=60):
+            ib_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, ok_stdout, "")
+
+        ib_acc = {
+            "id": "pro-2",
+            "transport": "instabox",
+            "transport_config": {"box_name": "demo-box", "wsl_distro": "Ubuntu-24.04"},
+        }
+        with (
+            patch.object(collectors, "get_wsl_proxy_url", return_value="http://127.0.0.1:49999"),
+            patch.object(collectors, "_run_subprocess", side_effect=fake_ib_run),
+        ):
+            collectors.fetch_account_usage(ib_acc)
+        self.assertEqual(len(ib_cmds), 1)
+        self.assertNotIn("127.0.0.1:49999", " ".join(ib_cmds[0]))
+
+        # 5. HiddenProcess streaming pipe round-trip on Windows hidden desktop
+        if sys.platform == "win32":
+            from win_hidden_exec import spawn_on_hidden_desktop
+
+            hp = spawn_on_hidden_desktop(
+                [sys.executable, "-u", "-c", "import sys; d=sys.stdin.buffer.read(); sys.stdout.buffer.write(b'ECHO:'+d); sys.stdout.buffer.flush()"]
+            )
+            self.assertIsNotNone(hp)
+            assert hp is not None
+            try:
+                self.assertTrue(hp.write_stdin(b"hello-hidden-pipe"))
+                hp.close_stdin()
+                out = bytearray()
+                while True:
+                    chunk = hp.read_stdout(1024)
+                    if not chunk:
+                        break
+                    out.extend(chunk)
+                self.assertEqual(bytes(out), b"ECHO:hello-hidden-pipe")
+            finally:
+                hp.close_stdout()
+                hp.close_stderr()
+                hp.terminate()
 
 
 class TestAnalyticsAndScheduler(unittest.TestCase):

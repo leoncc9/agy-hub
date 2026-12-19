@@ -19,6 +19,11 @@ from typing import Any
 from db import parse_iso, utc_now_iso
 from pricing import compute_turn_cost_usd
 from win_hidden_exec import run_on_hidden_desktop
+from wsl_proxy_bridge import (
+    get_wsl_proxy_url,
+    invalidate_wsl_proxy_bridge,
+    is_wsl_proxy_bridge_alive,
+)
 
 # Prevent official `agy` CLI from spawning detached `--bg-updater` -> `agy --version`
 # during silent background quota polling / check-ins (on Windows 11 with Windows Terminal
@@ -514,6 +519,33 @@ def _is_transient_network_error(raw_err: str) -> bool:
     return any(m in low for m in _TRANSIENT_NET_MARKERS)
 
 
+def _is_proxy_bridge_error(raw_err: str) -> bool:
+    low = _clean_cli_error_text(raw_err).lower()
+    return (
+        "proxyconnect" in low
+        or ("127.0.0.1:" in low and "connection refused" in low)
+        or "error connecting to proxy" in low
+    )
+
+
+def _wsl_proxy_env_prefix(cfg: dict[str, Any]) -> str:
+    """When Windows System Proxy is active, bridge it into WSL2 NAT via hidden stdio tunnel."""
+    if sys.platform != "win32":
+        return ""
+    if cfg.get("disable_proxy_bridge") or os.environ.get("AGY_HUB_DISABLE_WSL_PROXY_BRIDGE") == "1":
+        return ""
+    distro = (cfg.get("wsl_distro") or "").strip()
+    proxy_url = get_wsl_proxy_url(distro=distro)
+    if not proxy_url:
+        return ""
+    q_url = shlex.quote(proxy_url)
+    return (
+        f"export HTTP_PROXY={q_url} HTTPS_PROXY={q_url} "
+        f"http_proxy={q_url} https_proxy={q_url} "
+        f"NO_PROXY='localhost,127.0.0.1,::1' no_proxy='localhost,127.0.0.1,::1'; "
+    )
+
+
 def _format_agy_error(prefix: str, raw_err: str) -> str:
     msg = _clean_cli_error_text(raw_err)[:400]
     low = msg.lower()
@@ -576,12 +608,25 @@ def fetch_account_usage(account: dict[str, Any], timeout: int = 60) -> dict[str,
     if transport == "local":
         return fetch_local_usage(agy_bin=agy_bin, timeout=timeout)
     else:
-        remote_cmd = f"{_linux_agy_prefix(agy_bin)} usage --json"
+        proxy_prefix = _wsl_proxy_env_prefix(cfg) if transport == "wsl" else ""
+        remote_cmd = f"{proxy_prefix}{_linux_agy_prefix(agy_bin)} usage --json"
         cmd = _build_remote_wrapper(transport, cfg, remote_cmd)
         proc = _run_subprocess(cmd, timeout=timeout)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-            if _is_transient_network_error(err):
+            distro = (cfg.get("wsl_distro") or "").strip()
+            bridge_broken = (
+                transport == "wsl"
+                and bool(proxy_prefix)
+                and (_is_proxy_bridge_error(err) or not is_wsl_proxy_bridge_alive(distro))
+            )
+            if bridge_broken:
+                invalidate_wsl_proxy_bridge(distro)
+                proxy_prefix = _wsl_proxy_env_prefix(cfg)
+                remote_cmd = f"{proxy_prefix}{_linux_agy_prefix(agy_bin)} usage --json"
+                cmd = _build_remote_wrapper(transport, cfg, remote_cmd)
+                proc = _run_subprocess(cmd, timeout=timeout)
+            elif _is_transient_network_error(err):
                 time.sleep(1.5)
                 proc = _run_subprocess(cmd, timeout=timeout)
 
@@ -714,13 +759,27 @@ def trigger_account_checkin(
         ]
         proc = _run_subprocess(cmd, timeout=timeout + 20)
     else:
+        proxy_prefix = _wsl_proxy_env_prefix(cfg) if transport == "wsl" else ""
         remote_cmd = (
-            f"{_linux_agy_prefix(agy_bin)} -p {shlex.quote(prompt)} "
+            f"{proxy_prefix}{_linux_agy_prefix(agy_bin)} -p {shlex.quote(prompt)} "
             f"--model {shlex.quote(model)} --disable-slash-commands "
             f"--output-format json --print-timeout {int(timeout)}s"
         )
         cmd = _build_remote_wrapper(transport, cfg, remote_cmd)
         proc = _run_subprocess(cmd, timeout=timeout + 20)
+        if proc.returncode != 0 and transport == "wsl" and proxy_prefix:
+            err = (proc.stderr or proc.stdout or "").strip()
+            distro = (cfg.get("wsl_distro") or "").strip()
+            if _is_proxy_bridge_error(err) or not is_wsl_proxy_bridge_alive(distro):
+                invalidate_wsl_proxy_bridge(distro)
+                proxy_prefix = _wsl_proxy_env_prefix(cfg)
+                remote_cmd = (
+                    f"{proxy_prefix}{_linux_agy_prefix(agy_bin)} -p {shlex.quote(prompt)} "
+                    f"--model {shlex.quote(model)} --disable-slash-commands "
+                    f"--output-format json --print-timeout {int(timeout)}s"
+                )
+                cmd = _build_remote_wrapper(transport, cfg, remote_cmd)
+                proc = _run_subprocess(cmd, timeout=timeout + 20)
 
     duration = round(time.monotonic() - t0, 2)
     if proc.returncode != 0:
