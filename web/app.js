@@ -754,7 +754,8 @@
         const stLabel = l.status === "success" ? "成功" : l.status === "error" ? "失败" : "跳过";
         const extra = l.status === "success"
           ? `新周期至 ${fmtLocalTime(l.after_5h_reset)}`
-          : (l.message || "");
+          : maskEmailsInText(l.message || "");
+        const isLong = extra.length > 90;
         return `
           <tr>
             <td>${fmtLocalTime(l.started_at)}</td>
@@ -766,12 +767,18 @@
             </td>
             <td>
               <span class="${stCls}">${stLabel}</span>
-              <div class="muted-note">${escapeHtml(extra)}</div>
+              <div class="muted-note log-detail ${isLong ? "is-clamped" : ""}" ${isLong ? `title="点击展开/收起完整详情：${escapeHtml(extra)}"` : ""}>${escapeHtml(extra)}</div>
             </td>
           </tr>
         `;
       })
       .join("");
+
+    tbody.querySelectorAll(".log-detail.is-clamped").forEach((el) => {
+      el.addEventListener("click", () => {
+        el.classList.toggle("is-expanded");
+      });
+    });
   }
 
   function renderBillingMixAndChart(data) {

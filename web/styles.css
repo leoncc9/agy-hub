@@ -301,6 +301,7 @@ html, body {
   border-radius: var(--radius-lg);
   padding: 22px 24px;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+  min-width: 0;
 }
 
 /* HERO PANEL (Figure 1 Fidelity) */
@@ -321,6 +322,7 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .kpi-head {
@@ -555,7 +557,7 @@ html, body {
 
 .local-host-body {
   display: grid;
-  grid-template-columns: 0.95fr 1.25fr;
+  grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.25fr);
   gap: 24px;
   align-items: center;
 }
@@ -564,6 +566,7 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .local-acc-row {
@@ -807,6 +810,7 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  min-width: 0;
   transition: border-color 0.16s ease, transform 0.16s ease;
 }
 
@@ -828,6 +832,10 @@ html, body {
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
+}
+
+.acc-top > div {
+  min-width: 0;
 }
 
 .acc-title-wrap {
@@ -888,6 +896,7 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 11px;
+  min-width: 0;
 }
 
 .quota-row {
@@ -967,6 +976,7 @@ html, body {
   border: 1px solid rgba(239, 68, 68, 0.25);
   border-radius: 7px;
   padding: 7px 10px;
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 
@@ -1005,8 +1015,15 @@ html, body {
 /* Bottom Operational Grid */
 .ops-grid {
   display: grid;
-  grid-template-columns: 1.15fr 0.85fr;
+  grid-template-columns: minmax(0, 1.18fr) minmax(0, 0.82fr);
   gap: 16px;
+  align-items: stretch;
+}
+
+.ops-grid > .panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 
 .panel-head {
@@ -1015,6 +1032,10 @@ html, body {
   justify-content: space-between;
   gap: 10px;
   margin-bottom: 14px;
+}
+
+.panel-head > div {
+  min-width: 0;
 }
 
 .panel-title {
@@ -1029,12 +1050,34 @@ html, body {
 }
 
 .logs-wrap {
-  max-height: 330px;
+  flex: 1 1 auto;
+  max-height: 380px;
   overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
+}
+
+.logs-wrap::-webkit-scrollbar {
+  width: 6px;
+}
+
+.logs-wrap::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.logs-wrap::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+  border-radius: 999px;
+}
+
+.logs-wrap::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
 }
 
 .logs-table {
   width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;
@@ -1049,12 +1092,56 @@ html, body {
   position: sticky;
   top: 0;
   background: var(--bg-panel);
+  z-index: 1;
+  white-space: nowrap;
+}
+
+.logs-table th:nth-child(1),
+.logs-table td:nth-child(1) {
+  width: 72px;
+}
+
+.logs-table th:nth-child(2),
+.logs-table td:nth-child(2) {
+  width: 86px;
+}
+
+.logs-table th:nth-child(3),
+.logs-table td:nth-child(3) {
+  width: 64px;
+  white-space: nowrap;
+}
+
+.logs-table th:nth-child(4),
+.logs-table td:nth-child(4) {
+  width: 154px;
 }
 
 .logs-table td {
   padding: 9px 6px;
   border-bottom: 1px solid rgba(148, 163, 184, 0.06);
   vertical-align: top;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.log-detail {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.log-detail.is-clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.log-detail.is-clamped.is-expanded {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
 }
 
 .empty-cell {
@@ -1251,6 +1338,7 @@ html, body {
   border-radius: 7px;
   padding: 8px 10px;
   line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .transport-tip code {
@@ -1292,6 +1380,7 @@ html, body {
   padding: 10px 12px;
   border-radius: 8px;
   font-family: var(--font-mono);
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 
@@ -1356,11 +1445,14 @@ html, body {
 .toast.ok { border-left: 3px solid var(--green); }
 .toast.err { border-left: 3px solid var(--red); }
 
+@media (max-width: 1040px) {
+  .ops-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
 @media (max-width: 980px) {
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .local-host-body { grid-template-columns: 1fr; gap: 14px; }
-  .accounts-grid { grid-template-columns: 1fr; }
-  .ops-grid { grid-template-columns: 1fr; }
+  .local-host-body { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .accounts-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 560px) {
