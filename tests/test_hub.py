@@ -1444,6 +1444,113 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
         self.assertEqual(d_bot["kpis"]["baseline_mix"]["source"], "self_3d")
         self.assertAlmostEqual(d_bot["kpis"]["baseline_mix"]["cache_hit_rate_pct"], 60.0, places=1)
 
+    def test_mid_cycle_bonus_reset_preserves_calibration(self) -> None:
+        """Promotional/holiday mid-cycle resets (quota refilled to 100% while reset_time stays identical)
+        must NOT record huge negative deltas or mix pre-reset spend into post-reset current_cycle calibration."""
+        now = datetime.now(timezone.utc)
+        w_rst = (now + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        h5_rst = (now + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t_d3 = (now - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t_d2 = (now - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t_pre = (now - timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t_refill = (now - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t_post = (now - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t_now = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # 1. Pre-reset cycle: burn 99% weekly ($118.80 at $120/100%)
+        self.db.record_quota_snapshot(
+            "pro-1",
+            {"captured_at": t_d3, "gemini_weekly_rem": 1.00, "gemini_weekly_reset": w_rst, "gemini_5h_rem": 1.00, "gemini_5h_reset": h5_rst},
+        )
+        self.db.record_quota_snapshot(
+            "pro-1",
+            {"captured_at": t_pre, "gemini_weekly_rem": 0.01, "gemini_weekly_reset": w_rst, "gemini_5h_rem": 0.90, "gemini_5h_reset": h5_rst},
+        )
+        # 2. Holiday bonus refill: SAME w_rst, remaining jumps 0.01 -> 1.0061 (backend slight overfill!)
+        self.db.record_quota_snapshot(
+            "pro-1",
+            {"captured_at": t_refill, "gemini_weekly_rem": 1.0061, "gemini_weekly_reset": w_rst, "gemini_5h_rem": 0.90, "gemini_5h_reset": h5_rst},
+        )
+        # 3. Post-refill spend: burn 25% weekly ($30.00 at $120/100%)
+        self.db.record_quota_snapshot(
+            "pro-1",
+            {"captured_at": t_now, "gemini_weekly_rem": 0.75, "gemini_weekly_reset": w_rst, "gemini_5h_rem": 0.15, "gemini_5h_reset": h5_rst},
+        )
+
+        # Insert matching usage events: $118.80 pre-refill (40 turns) + $30.00 post-refill (40 turns)
+        pre_events = [
+            {
+                "source_key": f"pre:{i}",
+                "conversation_id": "pre",
+                "ts": t_d2,
+                "model": "gemini-4-neon",
+                "model_family": "gemini-4-neon",
+                "pool_group": "gemini",
+                "input_tokens": 50_000,
+                "cache_read_tokens": 950_000,
+                "output_tokens": 5_000,
+                "cost_usd": 118.80 / 40,
+            }
+            for i in range(40)
+        ]
+        post_events = [
+            {
+                "source_key": f"post:{i}",
+                "conversation_id": "post",
+                "ts": t_post,
+                "model": "gemini-4-neon",
+                "model_family": "gemini-4-neon",
+                "pool_group": "gemini",
+                "input_tokens": 20_000,
+                "cache_read_tokens": 380_000,
+                "output_tokens": 2_000,
+                "cost_usd": 30.00 / 40,
+            }
+            for i in range(40)
+        ]
+        self.db.insert_usage_events("pro-1", pre_events + post_events)
+
+        # Check deltas: NO negative wipeout; net 7d weekly delta = 0.99 + 0.25 = 1.24 (not 0.25!)
+        d_rows = self.db.query_rows(
+            "SELECT delta_fraction, reset_detected FROM quota_deltas WHERE account_id='pro-1' AND pool='gemini_weekly' ORDER BY id ASC"
+        )
+        self.assertTrue(all(r["delta_fraction"] >= -1e-7 for r in d_rows))
+        self.assertEqual(sum(r["reset_detected"] for r in d_rows), 1)
+        self.assertAlmostEqual(sum(r["delta_fraction"] for r in d_rows), 1.24, places=3)
+
+        # Both 7d Delta Mode AND current_cycle Bootstrap Mode must stay right at $120 (NOT $595!)
+        d_7d = compute_dashboard_analytics(self.db, account_ids=["pro-1"], time_range="7d")
+        self.assertEqual(d_7d["calibration_mode"], "delta")
+        self.assertAlmostEqual(d_7d["kpis"]["weekly_pool_value_usd"], 120.0, delta=1.5)
+        self.assertAlmostEqual(d_7d["kpis"]["window_weekly_deduction_pct"], 124.0, delta=0.5)
+
+        d_cur = compute_dashboard_analytics(self.db, account_ids=["pro-1"], time_range="current_cycle")
+        self.assertEqual(d_cur["calibration_mode"], "bootstrap")
+        self.assertAlmostEqual(d_cur["kpis"]["weekly_pool_value_usd"], 120.0, delta=1.5)
+        self.assertAlmostEqual(d_cur["kpis"]["window_cost_usd"], 30.0, delta=0.1)
+        self.assertAlmostEqual(d_cur["kpis"]["window_weekly_deduction_pct"], 25.0, delta=0.2)
+
+        # 4. Mid-cycle blank reset_time blink (e.g. 5h stays ~26% while weekly hits 0%) must NOT fire fake reset
+        from db import compute_pool_delta
+        d_blink_out = compute_pool_delta(0.2590, 0.2671, h5_rst, "")
+        self.assertIsNotNone(d_blink_out)
+        self.assertFalse(d_blink_out[1])
+        self.assertAlmostEqual(d_blink_out[0], -0.0081, places=4)
+        d_blink_back = compute_pool_delta(0.2671, 0.2591, "", h5_rst)
+        self.assertIsNotNone(d_blink_back)
+        self.assertFalse(d_blink_back[1])
+        self.assertAlmostEqual(d_blink_back[0], 0.0080, places=4)
+
+        # 5. Verify legacy DB auto-heal migration fixes corrupted negative deltas on startup
+        with self.db._connect() as conn:
+            conn.execute("UPDATE quota_deltas SET delta_fraction = -0.99, reset_detected = 0 WHERE reset_detected = 1")
+            conn.execute("DELETE FROM settings WHERE key = 'delta_logic_version'")
+        reopened = Database(self.db.db_path)
+        healed_sum = reopened.query_rows(
+            "SELECT SUM(delta_fraction) AS s FROM quota_deltas WHERE account_id='pro-1' AND pool='gemini_weekly'"
+        )[0]["s"]
+        self.assertAlmostEqual(healed_sum, 1.24, places=3)
+
 
 class TestHttpServerEndpoints(unittest.TestCase):
     def setUp(self) -> None:

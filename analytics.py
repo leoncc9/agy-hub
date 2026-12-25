@@ -96,25 +96,49 @@ def compute_dashboard_analytics(
     h5_rem_col = f"{h5_pool_col}_rem"
     h5_rst_col = f"{h5_pool_col}_reset"
 
-    def _account_window_start_iso(snap: dict[str, Any] | None) -> str | None:
+    def _effective_cycle_start_iso(
+        aid: str, pool_col: str, nominal_start_iso: str, upper_ts_iso: str
+    ) -> str:
+        """Advance cycle start past any mid-cycle bonus/promotional reset (same reset_time, quota refilled)."""
+        rows = db.query_rows(
+            """
+            SELECT from_ts, to_ts, curr_rem
+            FROM quota_deltas
+            WHERE account_id = ? AND pool = ? AND reset_detected = 1
+              AND to_ts > ? AND to_ts <= ?
+            ORDER BY to_ts DESC, id DESC
+            LIMIT 1
+            """,
+            (aid, pool_col, nominal_start_iso, upper_ts_iso),
+        )
+        if not rows:
+            return nominal_start_iso
+        r = rows[0]
+        curr_rem_f = float(r["curr_rem"] if r["curr_rem"] is not None else 0.0)
+        cand = str(r["to_ts"] or "") if curr_rem_f >= 0.995 else str(r["from_ts"] or "")
+        return cand if (cand and cand > nominal_start_iso) else nominal_start_iso
+
+    def _account_window_start_iso(aid: str, snap: dict[str, Any] | None) -> str | None:
         """Return UTC ISO lower bound for an account under the selected time_range.
 
         For `current_cycle` and `current_5h`, every account MUST use its own active
-        reset window rather than a shared pool minimum; returns None when the account's
-        current cycle is dormant/untouched (100%) or expired (0 spend in current cycle).
-        Returns "" for unbounded `all` range.
+        reset window (adjusted for any mid-cycle bonus refill) rather than a shared pool
+        minimum; returns None when the account's current cycle is dormant/untouched (100%)
+        or expired (0 spend in current cycle). Returns "" for unbounded `all` range.
         """
         if range_key == "current_5h":
             if snap and is_cycle_active(snap.get(h5_rem_col), snap.get(h5_rst_col), now):
                 rst_dt = parse_iso(snap.get(h5_rst_col))
                 if rst_dt:
-                    return (rst_dt - timedelta(hours=5, seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    nom = (rst_dt - timedelta(hours=5, seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    return _effective_cycle_start_iso(aid, h5_pool_col, nom, snap["captured_at"])
             return None
         if range_key == "current_cycle":
             if snap and is_cycle_active(snap.get(w_rem_col), snap.get(w_rst_col), now):
                 rst_dt = parse_iso(snap.get(w_rst_col))
                 if rst_dt:
-                    return (rst_dt - timedelta(days=7, seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    nom = (rst_dt - timedelta(days=7, seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    return _effective_cycle_start_iso(aid, weekly_pool_col, nom, snap["captured_at"])
             return None
         return range_start_iso
 
@@ -123,7 +147,7 @@ def compute_dashboard_analytics(
         per_acc_clauses: list[str] = []
         ev_params: list[Any] = [pool_group]
         for aid in scoped_ids:
-            acc_start = _account_window_start_iso(latest_snaps.get(aid))
+            acc_start = _account_window_start_iso(aid, latest_snaps.get(aid))
             if acc_start is not None:
                 per_acc_clauses.append("(account_id = ? AND ts >= ?)")
                 ev_params.extend([aid, acc_start])
@@ -308,7 +332,9 @@ def compute_dashboard_analytics(
             rw = db.query_rows(
                 f"""
                 SELECT COALESCE(SUM(delta_fraction), 0.0) AS total_delta,
-                       MIN(from_ts) AS min_ts, MAX(to_ts) AS max_ts, COUNT(*) AS cnt
+                       MIN(CASE WHEN reset_detected = 1 AND ABS(delta_fraction) <= 1e-7 THEN NULL ELSE from_ts END) AS min_ts,
+                       MAX(CASE WHEN reset_detected = 1 AND ABS(delta_fraction) <= 1e-7 THEN NULL ELSE to_ts END) AS max_ts,
+                       COUNT(*) AS cnt
                 FROM quota_deltas WHERE {d_where}
                 """,
                 tuple(w_dp),
@@ -316,7 +342,9 @@ def compute_dashboard_analytics(
             rh = db.query_rows(
                 f"""
                 SELECT COALESCE(SUM(delta_fraction), 0.0) AS total_delta,
-                       MIN(from_ts) AS min_ts, MAX(to_ts) AS max_ts, COUNT(*) AS cnt
+                       MIN(CASE WHEN reset_detected = 1 AND ABS(delta_fraction) <= 1e-7 THEN NULL ELSE from_ts END) AS min_ts,
+                       MAX(CASE WHEN reset_detected = 1 AND ABS(delta_fraction) <= 1e-7 THEN NULL ELSE to_ts END) AS max_ts,
+                       COUNT(*) AS cnt
                 FROM quota_deltas WHERE {d_where}
                 """,
                 tuple(h_dp),
@@ -391,11 +419,12 @@ def compute_dashboard_analytics(
             w_rem = snap.get(w_rem_col)
             w_rst = snap.get(w_rst_col)
             if w_rem is not None and is_cycle_active(w_rem, w_rst, now):
-                w_used = max(0.0, 1.0 - float(w_rem))
+                w_used = max(0.0, 1.0 - min(1.0, float(w_rem)))
                 out["scope_w_ded"] += w_used
                 rst_dt = parse_iso(w_rst)
                 if rst_dt and w_used > 1e-5:
-                    w_start = (rst_dt - timedelta(days=7, seconds=CYCLE_BOUNDARY_GRACE_SEC)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    w_nom = (rst_dt - timedelta(days=7, seconds=CYCLE_BOUNDARY_GRACE_SEC)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    w_start = _effective_cycle_start_iso(aid, weekly_pool_col, w_nom, snap["captured_at"])
                     r = db.query_rows(
                         """
                         SELECT COUNT(*) AS turns, COALESCE(SUM(cost_usd), 0.0) AS cost_usd
@@ -414,11 +443,12 @@ def compute_dashboard_analytics(
             h5_rem = snap.get(h5_rem_col)
             h5_rst = snap.get(h5_rst_col)
             if h5_rem is not None and is_cycle_active(h5_rem, h5_rst, now):
-                h5_used = max(0.0, 1.0 - float(h5_rem))
+                h5_used = max(0.0, 1.0 - min(1.0, float(h5_rem)))
                 out["scope_h5_ded"] += h5_used
                 rst_dt = parse_iso(h5_rst)
                 if rst_dt and h5_used > 1e-5:
-                    h5_start = (rst_dt - timedelta(hours=5, seconds=CYCLE_BOUNDARY_GRACE_SEC)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    h5_nom = (rst_dt - timedelta(hours=5, seconds=CYCLE_BOUNDARY_GRACE_SEC)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    h5_start = _effective_cycle_start_iso(aid, h5_pool_col, h5_nom, snap["captured_at"])
                     r = db.query_rows(
                         """
                         SELECT COUNT(*) AS turns, COALESCE(SUM(cost_usd), 0.0) AS cost_usd
@@ -794,7 +824,7 @@ def compute_dashboard_analytics(
             checkin_state = "pending_sync"
 
         # Account's own token spend in selected range (strictly per-account active cycle for current_cycle/current_5h)
-        acc_start = _account_window_start_iso(snap)
+        acc_start = _account_window_start_iso(aid, snap)
         if acc_start is None:
             acc_ev = {"turns": 0, "total_tokens": 0, "cost_usd": 0.0}
         else:

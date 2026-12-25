@@ -61,6 +61,77 @@ def is_cycle_active(
     return is_reset_active(reset_iso, now)
 
 
+# Same-cycle promotional/holiday bonus resets (e.g. Google refilling quota back to ~100%
+# WITHOUT changing reset_time) produce large upward jumps, unlike transient ~1-3% pre-hold refunds.
+MID_CYCLE_RESET_MIN_JUMP = 0.08
+MID_CYCLE_RESET_FULL_REM = 0.985
+MID_CYCLE_RESET_FULL_JUMP = 0.045
+DELTA_LOGIC_VERSION = 2
+
+
+def compute_pool_delta(
+    prev_rem: float | None,
+    curr_rem: float | None,
+    prev_reset: str,
+    curr_reset: str,
+) -> tuple[float, bool] | None:
+    """Compute (delta_fraction, reset_detected) between consecutive snapshots of one quota pool.
+
+    Distinguishes small transient Google pre-reservation refunds (<=4.5%, recorded as negative
+    rebound deltas) from mid-cycle promotional/admin quota refills where remaining jumps back up
+    sharply while `reset_time` stays unchanged (recorded as `reset_detected=True` so historical
+    consumption is preserved rather than erased by a massive negative delta).
+    """
+    if prev_rem is None or curr_rem is None:
+        return None
+    # Clamp rare backend overfills (e.g. 1.0061 right after a bonus refill) to [0.0, 1.0]
+    p_rem_f = min(1.0, max(0.0, float(prev_rem)))
+    c_rem_f = min(1.0, max(0.0, float(curr_rem)))
+
+    p_dt = parse_iso(prev_reset or "")
+    c_dt = parse_iso(curr_reset or "")
+    p_valid = p_dt is not None and p_dt.year > 1971
+    c_valid = c_dt is not None and c_dt.year > 1971
+    same_cycle = p_valid and c_valid and abs((c_dt - p_dt).total_seconds()) <= 120
+    reset_moved_forward = p_valid and c_valid and (c_dt - p_dt).total_seconds() > 120
+    # True dormant transitions require the dormant side to actually be near-full (>=98.5%);
+    # otherwise a temporary blank reset_time while mid-cycle (e.g. weekly hit 0%) is NOT a reset!
+    returned_to_dormant = p_valid and not c_valid and c_rem_f >= MID_CYCLE_RESET_FULL_REM and (c_rem_f - p_rem_f) > 0.005
+    activated_from_dormant = (not p_valid) and c_valid and p_rem_f >= MID_CYCLE_RESET_FULL_REM and c_rem_f < 0.99999
+
+    reset_detected = False
+    delta = 0.0
+    if same_cycle:
+        rebound = c_rem_f - p_rem_f
+        if rebound > MID_CYCLE_RESET_MIN_JUMP or (
+            c_rem_f >= MID_CYCLE_RESET_FULL_REM and rebound > MID_CYCLE_RESET_FULL_JUMP
+        ):
+            reset_detected = True
+            if c_rem_f < 0.99999:
+                delta = max(0.0, 1.0 - c_rem_f)
+        else:
+            diff = p_rem_f - c_rem_f
+            if abs(diff) > 1e-7:
+                delta = diff
+    elif reset_moved_forward or returned_to_dormant or activated_from_dormant:
+        # Ignore rolling placeholder reset_time drift while untouched at 100% -> 100%
+        if p_rem_f >= 0.999999 and c_rem_f >= 0.999999:
+            return None
+        reset_detected = True
+        if c_rem_f < 0.99999:
+            delta = max(0.0, 1.0 - c_rem_f)
+    elif (c_rem_f - p_rem_f) > 0.05:
+        reset_detected = True
+        if c_rem_f < 0.99999:
+            delta = max(0.0, 1.0 - c_rem_f)
+    elif abs(p_rem_f - c_rem_f) > 1e-7:
+        delta = p_rem_f - c_rem_f
+
+    if abs(delta) > 1e-7 or reset_detected:
+        return (delta, reset_detected)
+    return None
+
+
 def default_brain_dir() -> str:
     home = Path.home()
     return str(home / ".gemini" / "antigravity" / "brain")
@@ -381,6 +452,22 @@ class Database:
                         (first_acc["id"], "2020-01-01T00:00:00Z", "initial"),
                     )
 
+            # One-time auto-heal migration: rebuild quota_deltas whenever delta logic upgrades
+            # (e.g. v2 handles mid-cycle bonus resets where remaining jumps to 100% with same reset_time).
+            dv_row = conn.execute("SELECT value FROM settings WHERE key = 'delta_logic_version'").fetchone()
+            try:
+                cur_dv = int(json.loads(dv_row["value"])) if dv_row else 0
+            except Exception:
+                cur_dv = 0
+            if cur_dv < DELTA_LOGIC_VERSION:
+                snap_cnt = conn.execute("SELECT COUNT(*) FROM quota_snapshots").fetchone()[0]
+                if snap_cnt > 1:
+                    self._rebuild_quota_deltas_conn(conn)
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings(key, value) VALUES ('delta_logic_version', ?)",
+                    (json.dumps(DELTA_LOGIC_VERSION),),
+                )
+
     # ---- Settings ----
 
     def get_all_settings(self) -> dict[str, Any]:
@@ -625,44 +712,9 @@ class Database:
                     c_rem = snapshot.get(rem_col)
                     p_rst = prev.get(reset_col) or ""
                     c_rst = snapshot.get(reset_col) or ""
-                    if p_rem is None or c_rem is None:
-                        continue
-                    p_rem_f = float(p_rem)
-                    c_rem_f = float(c_rem)
-
-                    reset_detected = False
-                    delta = 0.0
-                    p_dt = parse_iso(p_rst)
-                    c_dt = parse_iso(c_rst)
-                    p_valid = p_dt is not None and p_dt.year > 1971
-                    c_valid = c_dt is not None and c_dt.year > 1971
-                    same_cycle = p_valid and c_valid and abs((c_dt - p_dt).total_seconds()) <= 120
-                    reset_moved_forward = p_valid and c_valid and (c_dt - p_dt).total_seconds() > 120
-                    returned_to_dormant = p_valid and not c_valid and (c_rem_f - p_rem_f) > 0.005
-                    activated_from_dormant = (not p_valid) and c_valid and c_rem_f < 0.99999
-
-                    if same_cycle:
-                        # Same quota window: positive for consumption, negative for Google pre-reservation refund!
-                        diff = p_rem_f - c_rem_f
-                        if abs(diff) > 1e-7:
-                            delta = diff
-                    elif reset_moved_forward or returned_to_dormant or activated_from_dormant:
-                        # Ignore rolling placeholder reset_time drift while untouched at 100% -> 100%
-                        if p_rem_f >= 0.999999 and c_rem_f >= 0.999999:
-                            continue
-                        reset_detected = True
-                        # After a reset (or first activation from 100%), consumption in new cycle is (1.0 - curr_rem)
-                        if c_rem_f < 0.99999:
-                            delta = max(0.0, 1.0 - c_rem_f)
-                    elif (c_rem_f - p_rem_f) > 0.05:
-                        # Fallback when timestamps are absent and quota jumped upward substantially
-                        reset_detected = True
-                        if c_rem_f < 0.99999:
-                            delta = max(0.0, 1.0 - c_rem_f)
-                    elif abs(p_rem_f - c_rem_f) > 1e-7:
-                        delta = p_rem_f - c_rem_f
-
-                    if abs(delta) > 1e-7 or reset_detected:
+                    res = compute_pool_delta(p_rem, c_rem, p_rst, c_rst)
+                    if res is not None:
+                        delta, reset_detected = res
                         conn.execute(
                             """
                             INSERT INTO quota_deltas (
@@ -676,8 +728,8 @@ class Database:
                                 prev["captured_at"],
                                 captured_at,
                                 delta,
-                                p_rem_f,
-                                c_rem_f,
+                                float(p_rem),
+                                float(c_rem),
                                 int(reset_detected),
                             ),
                         )
@@ -688,8 +740,8 @@ class Database:
         saved["captured_at"] = captured_at
         return saved
 
-    def rebuild_quota_deltas(self) -> int:
-        """Recompute all quota_deltas cleanly from quota_snapshots using current refund-aware reset logic."""
+    @staticmethod
+    def _rebuild_quota_deltas_conn(conn: sqlite3.Connection) -> int:
         pools = [
             ("gemini_weekly", "gemini_weekly_rem", "gemini_weekly_reset"),
             ("gemini_5h", "gemini_5h_rem", "gemini_5h_reset"),
@@ -697,76 +749,52 @@ class Database:
             ("p3_5h", "p3_5h_rem", "p3_5h_reset"),
         ]
         inserted = 0
-        with self._lock, self._connect() as conn:
-            conn.execute("DELETE FROM quota_deltas")
-            acc_ids = [
-                r["account_id"]
-                for r in conn.execute("SELECT DISTINCT account_id FROM quota_snapshots").fetchall()
-            ]
-            for aid in acc_ids:
-                snaps = conn.execute(
-                    "SELECT * FROM quota_snapshots WHERE account_id = ? ORDER BY captured_at ASC, id ASC",
-                    (aid,),
-                ).fetchall()
-                for idx in range(1, len(snaps)):
-                    prev = dict(snaps[idx - 1])
-                    curr = dict(snaps[idx])
-                    for pool_name, rem_col, reset_col in pools:
-                        p_rem = prev.get(rem_col)
-                        c_rem = curr.get(rem_col)
-                        if p_rem is None or c_rem is None:
-                            continue
-                        p_rem_f = float(p_rem)
-                        c_rem_f = float(c_rem)
-                        p_dt = parse_iso(prev.get(reset_col) or "")
-                        c_dt = parse_iso(curr.get(reset_col) or "")
-                        p_valid = p_dt is not None and p_dt.year > 1971
-                        c_valid = c_dt is not None and c_dt.year > 1971
-                        same_cycle = p_valid and c_valid and abs((c_dt - p_dt).total_seconds()) <= 120
-                        reset_moved_forward = p_valid and c_valid and (c_dt - p_dt).total_seconds() > 120
-                        returned_to_dormant = p_valid and not c_valid and (c_rem_f - p_rem_f) > 0.005
-                        activated_from_dormant = (not p_valid) and c_valid and c_rem_f < 0.99999
-
-                        reset_detected = False
-                        delta = 0.0
-                        if same_cycle:
-                            diff = p_rem_f - c_rem_f
-                            if abs(diff) > 1e-7:
-                                delta = diff
-                        elif reset_moved_forward or returned_to_dormant or activated_from_dormant:
-                            if p_rem_f >= 0.999999 and c_rem_f >= 0.999999:
-                                continue
-                            reset_detected = True
-                            if c_rem_f < 0.99999:
-                                delta = max(0.0, 1.0 - c_rem_f)
-                        elif (c_rem_f - p_rem_f) > 0.05:
-                            reset_detected = True
-                            if c_rem_f < 0.99999:
-                                delta = max(0.0, 1.0 - c_rem_f)
-                        elif abs(p_rem_f - c_rem_f) > 1e-7:
-                            delta = p_rem_f - c_rem_f
-
-                        if abs(delta) > 1e-7 or reset_detected:
-                            conn.execute(
-                                """
-                                INSERT INTO quota_deltas (
-                                    account_id, pool, from_ts, to_ts,
-                                    delta_fraction, prev_rem, curr_rem, reset_detected
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                                """,
-                                (
-                                    aid,
-                                    pool_name,
-                                    prev["captured_at"],
-                                    curr["captured_at"],
-                                    delta,
-                                    p_rem_f,
-                                    c_rem_f,
-                                    int(reset_detected),
-                                ),
-                            )
-                            inserted += 1
+        conn.execute("DELETE FROM quota_deltas")
+        acc_ids = [
+            r["account_id"]
+            for r in conn.execute("SELECT DISTINCT account_id FROM quota_snapshots").fetchall()
+        ]
+        for aid in acc_ids:
+            snaps = conn.execute(
+                "SELECT * FROM quota_snapshots WHERE account_id = ? ORDER BY captured_at ASC, id ASC",
+                (aid,),
+            ).fetchall()
+            for idx in range(1, len(snaps)):
+                prev = dict(snaps[idx - 1])
+                curr = dict(snaps[idx])
+                for pool_name, rem_col, reset_col in pools:
+                    p_rem = prev.get(rem_col)
+                    c_rem = curr.get(rem_col)
+                    res = compute_pool_delta(
+                        p_rem, c_rem, prev.get(reset_col) or "", curr.get(reset_col) or ""
+                    )
+                    if res is not None:
+                        delta, reset_detected = res
+                        conn.execute(
+                            """
+                            INSERT INTO quota_deltas (
+                                account_id, pool, from_ts, to_ts,
+                                delta_fraction, prev_rem, curr_rem, reset_detected
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                aid,
+                                pool_name,
+                                prev["captured_at"],
+                                curr["captured_at"],
+                                delta,
+                                float(p_rem),
+                                float(c_rem),
+                                int(reset_detected),
+                            ),
+                        )
+                        inserted += 1
         return inserted
+
+    def rebuild_quota_deltas(self) -> int:
+        """Recompute all quota_deltas cleanly from quota_snapshots using current refund-aware reset logic."""
+        with self._lock, self._connect() as conn:
+            return self._rebuild_quota_deltas_conn(conn)
 
     # ---- Usage Events ----
 
