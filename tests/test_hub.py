@@ -2003,6 +2003,85 @@ class TestHttpServerEndpoints(unittest.TestCase):
             self.assertEqual(max_wsl, 1, "WSL accounts must sync serially to avoid multi-agy RAM spikes")
             self.assertEqual(cleanup_calls, 1)
 
+    def test_configurable_local_baseline_windows_today_3d_7d_30d(self) -> None:
+        """Verify local baseline supports today / 3d / 7d / 30d with clean fallback and bot exclusion."""
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(Path(td) / "bl_win.db")
+            db.upsert_account({"id": "pro-1", "name": "Local", "transport": "wsl", "enabled": True})
+            db.upsert_account(
+                {
+                    "id": "pro-2",
+                    "name": "Bot",
+                    "transport": "ssh",
+                    "transport_config": {"exclude_from_local_baseline": True},
+                    "enabled": True,
+                }
+            )
+            now = datetime.now(timezone.utc)
+
+            def _ev(key: str, ts_dt: datetime, inp: int, cache: int, out: int = 10_000) -> dict:
+                return {
+                    "source_key": key,
+                    "conversation_id": key,
+                    "ts": ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "model": "gemini-4-neon-high",
+                    "model_family": "gemini-4-neon",
+                    "pool_group": "gemini",
+                    "input_tokens": inp,
+                    "cache_read_tokens": cache,
+                    "output_tokens": out,
+                    "cost_usd": 1.0,
+                }
+
+            # Local account: today=98% (200K), 2d ago=90% (1M), 5d ago=80% (1M), 15d ago=70% (1M)
+            local_today_mid = now.astimezone().replace(hour=0, minute=10, second=0, microsecond=0).astimezone(timezone.utc)
+            if local_today_mid > now:
+                local_today_mid = now - timedelta(seconds=5)
+            db.insert_usage_events(
+                "pro-1",
+                [
+                    _ev("t0", local_today_mid, 4_000, 196_000, 5_000),             # today: 98.0%
+                    _ev("t2", now - timedelta(days=2), 100_000, 900_000, 10_000),  # within 3d: combined ~91.3%
+                    _ev("t5", now - timedelta(days=5), 200_000, 800_000, 10_000),  # within 7d: combined ~86.2%
+                    _ev("t15", now - timedelta(days=15), 300_000, 700_000, 10_000),# within 30d: combined ~81.1%
+                ],
+            )
+            # Bot account today has terrible 20% cache hit -> must NOT pollute local baseline
+            db.insert_usage_events("pro-2", [_ev("b0", local_today_mid, 800_000, 200_000, 10_000)])
+
+            d_today = compute_dashboard_analytics(db, baseline_window="today")
+            d_3d = compute_dashboard_analytics(db, baseline_window="3d")
+            d_7d = compute_dashboard_analytics(db, baseline_window="7d")
+            d_30d = compute_dashboard_analytics(db, baseline_window="30d")
+
+            self.assertEqual(d_today["baseline_window"], "today")
+            self.assertEqual(d_today["kpis"]["baseline_mix"]["source"], "local_today")
+            self.assertFalse(d_today["kpis"]["baseline_mix"]["fallback"])
+            self.assertAlmostEqual(d_today["kpis"]["baseline_mix"]["cache_hit_rate_pct"], 98.0, places=1)
+
+            self.assertEqual(d_3d["kpis"]["baseline_mix"]["source"], "local_3d")
+            self.assertFalse(d_3d["kpis"]["baseline_mix"]["fallback"])
+            self.assertGreater(d_today["kpis"]["baseline_mix"]["cache_hit_rate_pct"], d_3d["kpis"]["baseline_mix"]["cache_hit_rate_pct"])
+
+            self.assertEqual(d_7d["kpis"]["baseline_mix"]["source"], "local_7d")
+            self.assertGreater(d_3d["kpis"]["baseline_mix"]["cache_hit_rate_pct"], d_7d["kpis"]["baseline_mix"]["cache_hit_rate_pct"])
+
+            self.assertEqual(d_30d["kpis"]["baseline_mix"]["source"], "local_30d")
+            self.assertGreater(d_7d["kpis"]["baseline_mix"]["cache_hit_rate_pct"], d_30d["kpis"]["baseline_mix"]["cache_hit_rate_pct"])
+
+            # Verify fallback when today has no local turns
+            with db._connect() as conn:
+                conn.execute("DELETE FROM usage_events WHERE source_key = 't0'")
+            d_today_fb = compute_dashboard_analytics(db, baseline_window="today")
+            self.assertEqual(d_today_fb["kpis"]["baseline_mix"]["source"], "local_30d")
+            self.assertTrue(d_today_fb["kpis"]["baseline_mix"]["fallback"])
+
+        # Verify HTTP endpoint honors ?baseline=7d
+        code, res7 = self._req("/api/dashboard?baseline=7d")
+        self.assertEqual(code, 200)
+        self.assertEqual(res7["baseline_window"], "7d")
+        self.assertEqual(res7["kpis"]["baseline_mix"]["window"], "7d")
+
 
 if __name__ == "__main__":
     unittest.main()

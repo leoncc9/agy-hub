@@ -3,6 +3,8 @@
 
   const THEME_KEY = "agy_hub_theme";
   const MASK_KEY = "agy_hub_mask_emails";
+  const MIX_BASIS_KEY = "agy_hub_mix_basis";
+  const VALID_MIX_BASES = new Set(["today", "3d", "7d", "30d", "window"]);
   const $ = (id) => document.getElementById(id);
 
   const loadPref = (key, fb) => {
@@ -21,7 +23,10 @@
     timeRange: "7d",
     poolGroup: "gemini",
     remainingBasis: "weekly",
-    mixBasis: "baseline",
+    mixBasis: (() => {
+      const saved = loadPref(MIX_BASIS_KEY, "30d");
+      return VALID_MIX_BASES.has(saved) ? saved : "30d";
+    })(),
     selectedDay: "",
     calOpen: false,
     calYear: new Date().getFullYear(),
@@ -407,6 +412,7 @@
   // ---- Unified Apple HIG Frosted-Glass Dropdown Menu Portal ----
   const IOS_SELECT_MAP = {
     scopeSelect: { btnId: "scopeSelectBtn", valId: "scopeSelectVal", align: "left" },
+    mixBasisSelect: { btnId: "mixBasisSelectBtn", valId: "mixBasisSelectVal", align: "right" },
     localBindSelect: { btnId: "localBindSelectBtn", valId: "localBindSelectVal", align: "right" },
     accTransport: { btnId: "accTransportBtn", valId: "accTransportVal", align: "left", matchWidth: true },
     accCheckinModel: { btnId: "accCheckinModelBtn", valId: "accCheckinModelVal", align: "left", matchWidth: true },
@@ -669,7 +675,8 @@
   // ---- Dashboard Fetch & Render Pipeline ----
   async function loadDashboard() {
     _lastDashboardLoadAt = Date.now();
-    const qs = new URLSearchParams({ range: state.timeRange, pool: state.poolGroup });
+    const baselineParam = state.mixBasis === "window" ? "30d" : state.mixBasis;
+    const qs = new URLSearchParams({ range: state.timeRange, pool: state.poolGroup, baseline: baselineParam });
     if (state.selectedAccountIds.length > 0) qs.set("accounts", state.selectedAccountIds.join(","));
     if (state.selectedDay) qs.set("day", state.selectedDay);
     try {
@@ -791,7 +798,7 @@
       : (srcLabels[k.structure_source] || "基准预设 (尚无对话日志)");
 
     const isWeeklyRem = state.remainingBasis === "weekly";
-    const useBaselineMix = state.mixBasis === "baseline" && (data.capacity_table_baseline || []).length > 0;
+    const useBaselineMix = state.mixBasis !== "window" && (data.capacity_table_baseline || []).length > 0;
     const remSum = isWeeklyRem ? Number(k.scope_weekly_rem_sum ?? 0) : Number(k.scope_h5_rem_sum ?? 0);
     const remPctStr = Number(k.active_snap_accounts || 0) > 0
       ? `${(remSum * 100).toFixed(Number(k.scope_account_count || 1) > 1 ? 0 : 1)}%`
@@ -807,12 +814,20 @@
       ? Number(k.baseline_mix?.cache_hit_rate_pct ?? k.cache_hit_rate_pct ?? 0).toFixed(1)
       : Number(k.cache_hit_rate_pct ?? 0).toFixed(1);
     const bLabelMap = {
-      local_30d: `本机30天均线 ${mixPct}%`, local_all: `本机历史均线 ${mixPct}%`,
-      self_30d: `本号30天均线 ${mixPct}%`, self_all: `本号历史均线 ${mixPct}%`,
-      pool_30d: `30天均线 ${mixPct}%`, pool_all: `历史均线 ${mixPct}%`, preset: `预设均线 ${mixPct}%`,
+      local_today: `本机今日均线 ${mixPct}%`, local_3d: `本机3天均线 ${mixPct}%`,
+      local_7d: `本机7天均线 ${mixPct}%`, local_30d: `本机30天均线 ${mixPct}%`, local_all: `本机历史均线 ${mixPct}%`,
+      self_today: `本号今日均线 ${mixPct}%`, self_3d: `本号3天均线 ${mixPct}%`,
+      self_7d: `本号7天均线 ${mixPct}%`, self_30d: `本号30天均线 ${mixPct}%`, self_all: `本号历史均线 ${mixPct}%`,
+      pool_today: `今日均线 ${mixPct}%`, pool_3d: `3天均线 ${mixPct}%`,
+      pool_7d: `7天均线 ${mixPct}%`, pool_30d: `30天均线 ${mixPct}%`, pool_all: `历史均线 ${mixPct}%`,
+      preset: `预设均线 ${mixPct}%`,
     };
+    const reqNames = { today: "今日", "3d": "近 3 天", "7d": "近 7 天", "30d": "近 30 天" };
+    const bText = bLabelMap[k.baseline_mix?.source] || `均线 ${mixPct}%`;
+    const fallbackPrefix = k.baseline_mix?.fallback && reqNames[state.mixBasis]
+      ? `${reqNames[state.mixBasis]}样本不足，暂按` : "按";
     $("capacityMixNote").textContent = useBaselineMix
-      ? `${scopeLabel} · 按${bLabelMap[k.baseline_mix?.source] || `均线 ${mixPct}%`}`
+      ? `${scopeLabel} · ${fallbackPrefix}${bText}`
       : `${scopeLabel} · 按当前窗口缓存 ${mixPct}%`;
 
     const rows = useBaselineMix ? (data.capacity_table_baseline || []) : (data.capacity_table || []);
@@ -1914,13 +1929,16 @@
 
   $("clearDayBtn")?.addEventListener("click", () => setSelectedDay(""));
 
-  $("mixBasisToggle").addEventListener("click", (e) => {
-    const btn = e.target.closest(".seg-btn");
-    if (!btn) return;
-    state.mixBasis = btn.dataset.mix;
-    document.querySelectorAll("#mixBasisToggle .seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
-    syncSegThumb("mixBasisToggle", true);
-    if (state.dashboard) renderHeroPanel(state.dashboard);
+  $("mixBasisSelect")?.addEventListener("change", (e) => {
+    const val = String(e.target.value || "30d");
+    state.mixBasis = VALID_MIX_BASES.has(val) ? val : "30d";
+    try { localStorage.setItem(MIX_BASIS_KEY, state.mixBasis); } catch {}
+    syncIosSelect("mixBasisSelect");
+    if (state.mixBasis === "window") {
+      if (state.dashboard) renderHeroPanel(state.dashboard);
+    } else {
+      loadDashboard();
+    }
   });
 
   $("remainingBasisToggle").addEventListener("click", (e) => {
@@ -2240,6 +2258,10 @@
   // ---- Boot & Desktop Ready Handshake ----
   applyTheme(state.theme, false, false);
   syncMaskEmailUI();
+  if ($("mixBasisSelect")) {
+    $("mixBasisSelect").value = state.mixBasis;
+    syncIosSelect("mixBasisSelect");
+  }
   requestAnimationFrame(() => syncAllSegThumbs(false));
   if (document.fonts && document.fonts.ready) {
     document.fonts.ready.then(() => syncAllSegThumbs(false));

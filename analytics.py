@@ -21,6 +21,18 @@ RANGE_DAYS: dict[str, float | None] = {
     "all": None,
 }
 
+BASELINE_WINDOWS = ("today", "3d", "7d", "30d")
+
+
+def _baseline_window_start_iso(window_key: str, now_utc: datetime) -> str:
+    """Return UTC ISO lower bound for a local coding baseline window (today/3d/7d/30d)."""
+    if window_key == "today":
+        local_today = now_utc.astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
+        return local_today.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    days_map = {"3d": 3, "7d": 7, "30d": 30}
+    days = days_map.get(window_key, 30)
+    return (now_utc - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
 # Fallback billing composition when zero transcript turns exist yet
 DEFAULT_BILLING_MIX = {
     "cache_hit_rate": 0.924,
@@ -80,6 +92,7 @@ def compute_dashboard_analytics(
     time_range: str = "7d",
     pool_group: str = "gemini",
     detail_day: str | None = None,
+    baseline_window: str = "30d",
 ) -> dict[str, Any]:
     """Compute all KPI cards, equivalent model capacity table, account states, and trend series."""
     now = datetime.now(timezone.utc)
@@ -291,31 +304,48 @@ def compute_dashboard_analytics(
             structure_source = "preset"
             structure_tokens = 0
 
-    # Stable 30-day local coding baseline mix (excludes remote bot/non-coding nodes from polluting local hit rate,
-    # while ALL enabled accounts still contribute their full remaining quota to scope_weekly_rem_sum/scope_h5_rem_sum).
-    recent_30d = (now - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Configurable local coding baseline mix (today / 3d / 7d / 30d).
+    # Excludes remote non-coding nodes from polluting local hit rate, while ALL enabled accounts
+    # still contribute their full remaining quota to scope_weekly_rem_sum / scope_h5_rem_sum.
+    b_win = baseline_window if baseline_window in BASELINE_WINDOWS else "30d"
+    b_start_iso = _baseline_window_start_iso(b_win, now)
+    recent_30d = _baseline_window_start_iso("30d", now)
+    min_req_tokens = 50_000 if b_win == "today" else 500_000
+
+    b_in, b_ca, b_out, b_tot = 0, 0, 0, 0
+    b_source = f"pool_{b_win}"
+
+    def _try_baseline(acc_list: list[str] | None, since_iso: str, source_tag: str, min_tok: int) -> bool:
+        nonlocal b_in, b_ca, b_out, b_tot, b_source
+        qi, qc, qo, qt = _query_mix(acc_list, since_iso)
+        if qt >= min_tok:
+            b_in, b_ca, b_out, b_tot = qi, qc, qo, qt
+            b_source = source_tag
+            return True
+        return False
+
+    matched_baseline = False
     if scoped_is_excluded_bot:
-        b_in, b_ca, b_out, b_tot = _query_mix(scoped_ids, recent_30d)
-        b_source = "self_30d"
-        if b_tot < 500_000:
-            b_in, b_ca, b_out, b_tot = _query_mix(scoped_ids, "")
-            b_source = "self_all"
+        matched_baseline = _try_baseline(scoped_ids, b_start_iso, f"self_{b_win}", min_req_tokens)
+        if not matched_baseline and b_win != "30d":
+            matched_baseline = _try_baseline(scoped_ids, recent_30d, "self_30d", 500_000)
+        if not matched_baseline:
+            matched_baseline = _try_baseline(scoped_ids, "", "self_all", 500_000)
     elif coding_ids:
-        b_in, b_ca, b_out, b_tot = _query_mix(coding_ids, recent_30d)
-        b_source = "local_30d"
-        if b_tot < 500_000:
-            b_in, b_ca, b_out, b_tot = _query_mix(coding_ids, "")
-            b_source = "local_all"
-    else:
-        b_in, b_ca, b_out, b_tot = 0, 0, 0, 0
-        b_source = "pool_30d"
-    if b_tot < 500_000:
-        b_in, b_ca, b_out, b_tot = _query_mix(None, recent_30d)
-        b_source = "pool_30d"
-    if b_tot < 500_000:
-        b_in, b_ca, b_out, b_tot = _query_mix(None, "")
-        b_source = "pool_all"
-    if b_tot > 0:
+        matched_baseline = _try_baseline(coding_ids, b_start_iso, f"local_{b_win}", min_req_tokens)
+        if not matched_baseline and b_win != "30d":
+            matched_baseline = _try_baseline(coding_ids, recent_30d, "local_30d", 500_000)
+        if not matched_baseline:
+            matched_baseline = _try_baseline(coding_ids, "", "local_all", 500_000)
+
+    if not matched_baseline:
+        matched_baseline = _try_baseline(None, b_start_iso, f"pool_{b_win}", min_req_tokens)
+    if not matched_baseline and b_win != "30d":
+        matched_baseline = _try_baseline(None, recent_30d, "pool_30d", 500_000)
+    if not matched_baseline:
+        matched_baseline = _try_baseline(None, "", "pool_all", 1)
+
+    if matched_baseline and b_tot > 0:
         base_cache_hit = (b_ca / (b_ca + b_in)) if (b_ca + b_in) > 0 else 0.0
         base_share_cache = b_ca / b_tot
         base_share_input = b_in / b_tot
@@ -1202,6 +1232,7 @@ def compute_dashboard_analytics(
         "scope_account_ids": scoped_ids,
         "time_range": range_key,
         "pool_group": pool_group,
+        "baseline_window": b_win,
         "calibration_mode": calibration_mode,
         "local_host": local_host_payload,
         "recommendation": recommendation,
@@ -1235,6 +1266,8 @@ def compute_dashboard_analytics(
                 "share_output": round(base_share_output, 4),
                 "tokens": b_tot,
                 "source": b_source,
+                "window": b_win,
+                "fallback": not b_source.endswith(f"_{b_win}"),
             },
             "scope_weekly_rem_sum": round(scope_weekly_rem_sum, 4),
             "scope_h5_rem_sum": round(scope_h5_rem_sum, 4),

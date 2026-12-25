@@ -152,9 +152,19 @@
           <span class="capacity-note" id="capacityMixNote">按官网定价与本机 30 天均线折算</span>
         </div>
         <div class="capacity-controls">
-          <div class="seg-control seg-sm" id="mixBasisToggle">
-            <button class="seg-btn active" data-mix="baseline" title="按本机与 WSL 节点近 30 天缓存均值折算，总剩余额度仍包含全部选中账号">本机30天均线</button>
-            <button class="seg-btn" data-mix="window" title="按当前选中窗口的瞬时缓存命中率折算">当前窗口</button>
+          <div class="ios-select-host" id="mixBasisSelectHost">
+            <button type="button" class="ios-select-pill" id="mixBasisSelectBtn" aria-haspopup="listbox" aria-expanded="false" title="选择等效 Token 容量的缓存命中率折算基准">
+              <span class="select-prefix">折算</span>
+              <span class="select-value" id="mixBasisSelectVal">本机 30 天</span>
+              <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
+            <select id="mixBasisSelect" class="ios-select-hidden" tabindex="-1" aria-hidden="true">
+              <option value="today" data-sub="今日">本机今天</option>
+              <option value="3d" data-sub="3d">本机 3 天</option>
+              <option value="7d" data-sub="7d">本机 7 天</option>
+              <option value="30d" data-sub="30d" data-divider-after="1" selected>本机 30 天</option>
+              <option value="window" data-sub="瞬时">当前窗口</option>
+            </select>
           </div>
           <div class="seg-control seg-sm" id="remainingBasisToggle">
             <button class="seg-btn active" data-basis="weekly">周池剩余</button>

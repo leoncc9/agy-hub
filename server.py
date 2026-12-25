@@ -239,12 +239,14 @@ def make_handler(ctx: HubContext):
                     time_range = (qs.get("range", ["7d"])[0] or "7d").strip()
                     pool_group = (qs.get("pool", ["gemini"])[0] or "gemini").strip()
                     detail_day = (qs.get("day", [""])[0] or "").strip() or None
+                    baseline_window = (qs.get("baseline", ["30d"])[0] or "30d").strip()
                     payload = compute_dashboard_analytics(
                         ctx.db,
                         account_ids=acc_ids,
                         time_range=time_range,
                         pool_group=pool_group,
                         detail_day=detail_day,
+                        baseline_window=baseline_window,
                     )
                     payload["scheduler"] = ctx.scheduler.status()
                     payload["recent_checkins"] = ctx.db.list_checkin_logs(limit=25)
