@@ -19,9 +19,11 @@ from collectors import (
     trigger_account_checkin,
 )
 from db import DEFAULT_PROMPT_POOL, Database, is_cycle_active, is_reset_active, parse_iso, utc_now_iso
+from wsl_proxy_bridge import close_idle_wsl_proxy_bridges
 
 
 REMOTE_POLL_TRANSPORTS = {"wsl", "ssh", "docker", "http_pull", "instabox"}
+WSL_SERIAL_TRANSPORTS = {"wsl", "instabox"}
 
 
 def _same_timestamp(ts_a: str | None, ts_b: str | None, tol_sec: float = 5.0) -> bool:
@@ -449,6 +451,7 @@ class HubScheduler:
                     self.checkin_account(active_local_id, trigger_type="auto_smart", pool_group="3p")
 
         # ---- 2. Remote Background Nodes (WSL / SSH / Docker / HTTP Pull) ----
+        wsl_touched = False
         for acc in self.db.list_accounts():
             if not acc["enabled"]:
                 continue
@@ -469,6 +472,8 @@ class HubScheduler:
 
             node_sync_ok = acc.get("last_sync_status") != "error"
             if due_for_poll or due_for_reset_refresh or (snap is None and elapsed >= retry_gap):
+                if acc["transport"] in WSL_SERIAL_TRANSPORTS:
+                    wsl_touched = True
                 res = self.sync_account(aid, include_transcripts=True)
                 node_sync_ok = bool(res.get("ok"))
                 if res.get("ok"):
@@ -476,11 +481,18 @@ class HubScheduler:
 
             if global_checkin and node_sync_ok and acc["checkin_enabled"] and snap:
                 if self._needs_gemini_checkin(aid, snap, now, after_reset_delay, cooldown_sec):
+                    if acc["transport"] in WSL_SERIAL_TRANSPORTS:
+                        wsl_touched = True
                     self.checkin_account(aid, trigger_type="auto_smart", pool_group="gemini")
 
             if global_checkin and node_sync_ok and acc.get("checkin_3p_enabled") and snap:
                 if self._needs_3p_checkin(aid, snap, now, after_reset_delay, cooldown_sec):
+                    if acc["transport"] in WSL_SERIAL_TRANSPORTS:
+                        wsl_touched = True
                     self.checkin_account(aid, trigger_type="auto_smart", pool_group="3p")
+
+        if wsl_touched:
+            close_idle_wsl_proxy_bridges()
 
     def _handle_health_transition(
         self, account_id: str, health: dict[str, int], error_msg: str = ""
@@ -713,18 +725,33 @@ class HubScheduler:
             lock.release()
 
     def sync_all_enabled(self) -> list[dict[str, Any]]:
-        """Sync local host and all enabled remote nodes in parallel."""
+        """Sync local host and non-WSL remotes in parallel, while running WSL nodes serially to cap WSL peak RAM."""
         remote_accs = [
             acc
             for acc in self.db.list_accounts()
             if acc["enabled"] and acc["transport"] in REMOTE_POLL_TRANSPORTS
         ]
+        wsl_accs = [a for a in remote_accs if a["transport"] in WSL_SERIAL_TRANSPORTS]
+        other_accs = [a for a in remote_accs if a["transport"] not in WSL_SERIAL_TRANSPORTS]
         results: list[dict[str, Any]] = []
+
+        def _sync_wsl_serially() -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            try:
+                for a in wsl_accs:
+                    out.append(self.sync_account(a["id"], True))
+            finally:
+                close_idle_wsl_proxy_bridges()
+            return out
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
             futs = [pool.submit(self.sync_local_host, True)]
-            futs.extend(pool.submit(self.sync_account, a["id"], True) for a in remote_accs)
+            futs.extend(pool.submit(self.sync_account, a["id"], True) for a in other_accs)
+            wsl_fut = pool.submit(_sync_wsl_serially) if wsl_accs else None
             for fut in concurrent.futures.as_completed(futs):
                 results.append(fut.result())
+            if wsl_fut is not None:
+                results.extend(wsl_fut.result())
         return results
 
     def checkin_all_eligible(

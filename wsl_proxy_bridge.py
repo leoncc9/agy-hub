@@ -39,7 +39,7 @@ FRAME_DATA = 2
 FRAME_CLOSE = 3
 _HDR_STRUCT = struct.Struct("!BII")
 
-DEFAULT_IDLE_TIMEOUT_SEC = 180.0
+DEFAULT_IDLE_TIMEOUT_SEC = 15.0
 
 # Runs inside Linux WSL2 via `python3 -u -c <_WSL_MUX_SCRIPT>`.
 # Listens on loopback 127.0.0.1:0 inside WSL and multiplexes TCP streams over binary stdin/stdout.
@@ -669,7 +669,7 @@ class WslProxyBridgeManager:
 
     def _reaper_loop(self) -> None:
         while True:
-            time.sleep(30.0)
+            time.sleep(5.0)
             to_close: list[_WslDistroBridge] = []
             now = time.monotonic()
             with self._lock:
@@ -737,6 +737,20 @@ class WslProxyBridgeManager:
             except Exception:
                 pass
 
+    def close_idle(self) -> int:
+        """Immediately close any bridge that has zero active proxied connections (lets WSL2 sleep)."""
+        to_close: list[_WslDistroBridge] = []
+        with self._lock:
+            for key, bridge in list(self._bridges.items()):
+                if not bridge.is_alive() or bridge.active_connection_count() == 0:
+                    to_close.append(self._bridges.pop(key))
+        for b in to_close:
+            try:
+                b.close()
+            except Exception:
+                pass
+        return len(to_close)
+
     def close_all(self) -> None:
         with self._lock:
             bridges = list(self._bridges.values())
@@ -762,6 +776,10 @@ def is_wsl_proxy_bridge_alive(distro: str = "") -> bool:
 
 def invalidate_wsl_proxy_bridge(distro: str = "") -> None:
     _MANAGER.invalidate(distro=distro)
+
+
+def close_idle_wsl_proxy_bridges() -> int:
+    return _MANAGER.close_idle()
 
 
 def close_all_wsl_proxy_bridges() -> None:

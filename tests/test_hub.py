@@ -1930,6 +1930,79 @@ class TestHttpServerEndpoints(unittest.TestCase):
         self.assertNotIn("pulseDot", css_text)
         self.assertNotIn("will-change:", css_text)
 
+    def test_wsl_serial_sync_and_idle_bridge_cleanup(self) -> None:
+        """sync_all_enabled must run WSL nodes serially (to cap WSL RAM) and close idle proxy bridges."""
+        from unittest.mock import patch
+        import time as _time
+        import scheduler as sched_mod
+        import wsl_proxy_bridge
+
+        class _DummyBridge:
+            def __init__(self, active: int) -> None:
+                self._active = active
+                self.closed = False
+
+            def is_alive(self) -> bool:
+                return not self.closed
+
+            def active_connection_count(self) -> int:
+                return self._active
+
+            def close(self) -> None:
+                self.closed = True
+
+        mgr = wsl_proxy_bridge.WslProxyBridgeManager(idle_timeout_sec=15.0)
+        b_idle = _DummyBridge(active=0)
+        b_busy = _DummyBridge(active=2)
+        mgr._bridges["ubuntu-idle"] = b_idle
+        mgr._bridges["ubuntu-busy"] = b_busy
+        closed_n = mgr.close_idle()
+        self.assertEqual(closed_n, 1)
+        self.assertTrue(b_idle.closed)
+        self.assertFalse(b_busy.closed)
+        self.assertNotIn("ubuntu-idle", mgr._bridges)
+        self.assertIn("ubuntu-busy", mgr._bridges)
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(Path(td) / "wsl_serial.db")
+            db.upsert_account({"id": "pro-1", "name": "W1", "transport": "wsl", "enabled": True})
+            db.upsert_account({"id": "pro-2", "name": "W2", "transport": "wsl", "enabled": True})
+            db.upsert_account({"id": "pro-3", "name": "S1", "transport": "ssh", "enabled": True})
+            sch = HubScheduler(db)
+
+            active_wsl = 0
+            max_wsl = 0
+            lock = threading.Lock()
+            cleanup_calls = 0
+
+            def fake_sync(aid: str, include_transcripts: bool = True):
+                nonlocal active_wsl, max_wsl
+                is_wsl = aid in ("pro-1", "pro-2")
+                if is_wsl:
+                    with lock:
+                        active_wsl += 1
+                        max_wsl = max(max_wsl, active_wsl)
+                    _time.sleep(0.06)
+                    with lock:
+                        active_wsl -= 1
+                return {"ok": True, "account_id": aid}
+
+            def fake_close_idle():
+                nonlocal cleanup_calls
+                cleanup_calls += 1
+                return 0
+
+            with (
+                patch.object(sch, "sync_local_host", return_value={"ok": True, "account_id": "local"}),
+                patch.object(sch, "sync_account", side_effect=fake_sync),
+                patch.object(sched_mod, "close_idle_wsl_proxy_bridges", side_effect=fake_close_idle),
+            ):
+                res = sch.sync_all_enabled()
+
+            self.assertEqual(len(res), 4)
+            self.assertEqual(max_wsl, 1, "WSL accounts must sync serially to avoid multi-agy RAM spikes")
+            self.assertEqual(cleanup_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
