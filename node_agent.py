@@ -22,7 +22,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -92,14 +92,14 @@ def _popen_kwargs() -> dict[str, Any]:
     return kwargs
 
 
-def run_agy_usage(agy_bin: str) -> dict[str, Any]:
+def _run_agy_json(cmd: list[str], timeout: int) -> dict[str, Any]:
     proc = subprocess.run(
-        [resolve_agy(agy_bin), "usage", "--json"],
+        cmd,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=60,
+        timeout=timeout,
         **_popen_kwargs(),
     )
     if proc.returncode != 0:
@@ -107,8 +107,12 @@ def run_agy_usage(agy_bin: str) -> dict[str, Any]:
     return extract_json(proc.stdout)
 
 
+def run_agy_usage(agy_bin: str) -> dict[str, Any]:
+    return _run_agy_json([resolve_agy(agy_bin), "usage", "--json"], timeout=60)
+
+
 def run_agy_checkin(agy_bin: str, model: str, prompt: str, timeout: int = 90) -> dict[str, Any]:
-    proc = subprocess.run(
+    return _run_agy_json(
         [
             resolve_agy(agy_bin),
             "-p",
@@ -121,16 +125,8 @@ def run_agy_checkin(agy_bin: str, model: str, prompt: str, timeout: int = 90) ->
             "--print-timeout",
             f"{timeout}s",
         ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         timeout=timeout + 20,
-        **_popen_kwargs(),
     )
-    if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or proc.stdout or f"rc={proc.returncode}").strip())
-    return extract_json(proc.stdout)
 
 
 def scan_transcript_tuples(brain_dir: str, since_ts: str = "") -> list[list[Any]]:

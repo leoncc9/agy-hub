@@ -185,11 +185,12 @@ def get_rate_for_timestamp(
         return PriceRate(3.00, 15.00, 0.15)
 
     chosen = tiers[0]
-    for tier in sorted(tiers, key=lambda x: x.get("effective_from", "")):
-        if ts_iso >= tier.get("effective_from", ""):
-            chosen = tier
-        else:
-            break
+    if len(tiers) > 1:
+        for tier in sorted(tiers, key=lambda x: x.get("effective_from", "")):
+            if ts_iso >= tier.get("effective_from", ""):
+                chosen = tier
+            else:
+                break
     return PriceRate(
         input_per_1m=float(chosen["input_per_1m"]),
         output_per_1m=float(chosen["output_per_1m"]),

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import concurrent.futures
 import json
 import mimetypes
 import os
@@ -69,6 +68,7 @@ class HubContext:
         desktop_mode: bool = False,
         on_show_window: Callable[[], None] | None = None,
         on_window_ready: Callable[[], None] | None = None,
+        on_theme_change: Callable[[str], None] | None = None,
         on_checkin_event: Callable[[dict[str, Any]], None] | None = None,
         on_alert_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
@@ -76,6 +76,7 @@ class HubContext:
         self.desktop_mode = desktop_mode
         self.on_show_window = on_show_window
         self.on_window_ready = on_window_ready
+        self.on_theme_change = on_theme_change
         self.on_alert_event = on_alert_event
         self.scheduler = HubScheduler(
             self.db, on_checkin_event=on_checkin_event, on_alert_event=on_alert_event
@@ -237,82 +238,6 @@ def make_handler(ctx: HubContext):
                     self._send_json(payload)
                     return
 
-                if path == "/api/local/sync":
-                    res = ctx.scheduler.sync_local_host(include_transcripts=True)
-                    self._send_json(res, status=200 if res.get("ok") else 400)
-                    return
-
-                if path == "/api/local/bind":
-                    target_id = str(body.get("account_id") or "").strip()
-                    if not target_id:
-                        self._send_json({"ok": False, "error": "Missing account_id"}, status=400)
-                        return
-                    commit_pending = bool(body.get("commit_pending", True))
-                    updated_state = ctx.db.switch_local_active_account(
-                        target_id,
-                        match_method="manual",
-                        commit_pending=commit_pending,
-                    )
-                    # Optionally refresh immediately if no pending snapshot was flushed
-                    if body.get("sync_now"):
-                        ctx.scheduler.sync_local_host(include_transcripts=True)
-                    self._send_json({"ok": True, "local_host": updated_state})
-                    return
-
-                if path == "/api/local/checkin":
-                    lstate = ctx.db.get_local_host_state()
-                    aid = lstate.get("active_account_id") or ""
-                    if not aid or lstate.get("switch_suspected"):
-                        self._send_json(
-                            {"ok": False, "error": "请先确认本机当前登录账号的归属槽位，再执行签到。"},
-                            status=400,
-                        )
-                        return
-                    pool_group = str(body.get("pool_group", "gemini"))
-                    force = bool(body.get("force", True))
-                    res = ctx.scheduler.checkin_account(
-                        aid, trigger_type="manual", pool_group=pool_group, force=force
-                    )
-                    self._send_json(res, status=200 if res.get("ok") else 400)
-                    return
-
-                if path == "/api/local/identity":
-                    # Optional webhook called by official agy statusLine script
-                    email = str(body.get("email") or "").strip()
-                    tier = str(body.get("plan_tier") or "Pro").strip()
-                    updates: dict[str, Any] = {"plan_tier": tier}
-                    if email:
-                        updates["detected_email"] = email
-                        matched = next(
-                            (a for a in ctx.db.list_accounts() if (a.get("email") or "").strip().lower() == email.lower()),
-                            None,
-                        )
-                        if matched:
-                            ctx.db.switch_local_active_account(
-                                matched["id"], match_method="email", detected_email=email, commit_pending=True
-                            )
-                    ctx.db.update_local_host_state(updates)
-                    self._send_json({"ok": True})
-                    return
-
-                if path == "/api/local/install-statusline":
-                    res = install_agy_statusline_hook()
-                    self._send_json(res)
-                    return
-
-                if path == "/api/alerts/test":
-                    merged = {**ctx.db.get_all_settings(), **body}
-                    title = "Antigravity Pro Hub 告警通道测试"
-                    msg = f"测试推送成功（时间 {utc_now_iso()}）。当节点连续失败达到阈值时，你将收到类似通知。"
-                    res = send_webhook_alert(merged, title, msg, level="info")
-                    if ctx.on_alert_event:
-                        try:
-                            ctx.on_alert_event({"level": "info", "title": title, "message": msg})
-                        except Exception:
-                            pass
-                    self._send_json(res, status=200 if res.get("ok") else 400)
-                    return
-
                 if path == "/api/accounts":
                     self._send_json({"accounts": ctx.db.list_accounts()})
                     return
@@ -365,6 +290,13 @@ def make_handler(ctx: HubContext):
                     if ctx.on_window_ready:
                         ctx.on_window_ready()
                     self._send_json({"ok": True, "desktop_mode": ctx.desktop_mode})
+                    return
+
+                if path == "/api/window/theme":
+                    theme = "light" if str(body.get("theme") or "").lower() == "light" else "dark"
+                    if ctx.on_theme_change:
+                        ctx.on_theme_change(theme)
+                    self._send_json({"ok": True, "theme": theme})
                     return
 
                 if path == "/api/app/autostart":
@@ -455,43 +387,14 @@ def make_handler(ctx: HubContext):
                     return
 
                 if path == "/api/sync-all":
-                    results: list[dict[str, Any]] = []
-                    remote_accs = [
-                        a
-                        for a in ctx.db.list_accounts()
-                        if a["enabled"] and a["transport"] in ("wsl", "ssh", "docker", "instabox", "http_pull")
-                    ]
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
-                        futs = [pool.submit(ctx.scheduler.sync_local_host, True)]
-                        futs.extend(pool.submit(ctx.scheduler.sync_account, a["id"], True) for a in remote_accs)
-                        for fut in concurrent.futures.as_completed(futs):
-                            results.append(fut.result())
+                    results = ctx.scheduler.sync_all_enabled()
                     self._send_json({"ok": True, "results": results})
                     return
 
                 if path == "/api/checkin-all":
                     force = bool(body.get("force", False))
                     pool_group = str(body.get("pool_group", "gemini"))
-                    lstate = ctx.db.get_local_host_state()
-                    active_local_id = "" if lstate.get("switch_suspected") else (lstate.get("active_account_id") or "")
-                    enabled = [
-                        a
-                        for a in ctx.db.list_accounts()
-                        if a["enabled"]
-                        and (a["transport"] in ("wsl", "ssh", "docker", "instabox", "http_pull") or a["id"] == active_local_id)
-                    ]
-                    results = []
-                    for a in enabled:
-                        if not force and not a["checkin_enabled"]:
-                            continue
-                        results.append(
-                            ctx.scheduler.checkin_account(
-                                a["id"],
-                                trigger_type="manual",
-                                pool_group=pool_group,
-                                force=force,
-                            )
-                        )
+                    results = ctx.scheduler.checkin_all_eligible(force=force, pool_group=pool_group)
                     self._send_json({"ok": True, "results": results})
                     return
 

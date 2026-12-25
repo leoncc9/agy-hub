@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import random
 import threading
@@ -539,7 +540,7 @@ class HubScheduler:
         latest_map = self.db.get_latest_snapshots_map()
         for other in self.db.list_accounts():
             oid = other["id"]
-            if oid == account_id or not other["enabled"]:
+            if oid == account_id or not other["enabled"] or not other.get("checkin_enabled", True):
                 continue
             osnap = latest_map.get(oid)
             if osnap and is_cycle_active(osnap.get("gemini_5h_rem"), osnap.get("gemini_5h_reset"), now):
@@ -711,10 +712,43 @@ class HubScheduler:
             lock.release()
 
     def sync_all_enabled(self) -> list[dict[str, Any]]:
-        results = [self.sync_local_host(include_transcripts=True)]
-        for acc in self.db.list_accounts():
-            if acc["enabled"] and acc["transport"] in REMOTE_POLL_TRANSPORTS:
-                results.append(self.sync_account(acc["id"], include_transcripts=True))
+        """Sync local host and all enabled remote nodes in parallel."""
+        remote_accs = [
+            acc
+            for acc in self.db.list_accounts()
+            if acc["enabled"] and acc["transport"] in REMOTE_POLL_TRANSPORTS
+        ]
+        results: list[dict[str, Any]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+            futs = [pool.submit(self.sync_local_host, True)]
+            futs.extend(pool.submit(self.sync_account, a["id"], True) for a in remote_accs)
+            for fut in concurrent.futures.as_completed(futs):
+                results.append(fut.result())
+        return results
+
+    def checkin_all_eligible(
+        self, force: bool = False, pool_group: str = "gemini"
+    ) -> list[dict[str, Any]]:
+        """Check in all enabled operable accounts (skipping disabled auto-checkin unless forced)."""
+        lstate = self.db.get_local_host_state()
+        active_local_id = "" if lstate.get("switch_suspected") else (lstate.get("active_account_id") or "")
+        eligible = [
+            a
+            for a in self.db.list_accounts()
+            if a["enabled"]
+            and (a["transport"] in REMOTE_POLL_TRANSPORTS or a["id"] == active_local_id)
+            and (force or a["checkin_enabled"])
+        ]
+        results: list[dict[str, Any]] = []
+        for a in eligible:
+            results.append(
+                self.checkin_account(
+                    a["id"],
+                    trigger_type="manual",
+                    pool_group=pool_group,
+                    force=force,
+                )
+            )
         return results
 
     def checkin_account(

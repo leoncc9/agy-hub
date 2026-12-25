@@ -1658,6 +1658,55 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
         a4 = next(a for a in d4["accounts"] if a["id"] == "pro-2")
         self.assertEqual(a4["sync_error_severity"], "error")
 
+    def test_stagger_timeline_slots_wait_until_and_bot_exclusion(self) -> None:
+        """Accounts with checkin_enabled=False must NOT block stagger slots or trigger cluster warnings,
+        while still appearing on timeline_slots; deferred dormant accounts expose exact stagger_wait_until."""
+        now = datetime.now(timezone.utc)
+        t_now = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        w_rst = (now + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # pro-1: auto-checkin ON, active 5h reset in 4h40m (only 20m away from now+5h!)
+        self.db.upsert_account({"id": "pro-1", "name": "Pro #1", "transport": "wsl", "enabled": True, "checkin_enabled": True})
+        # pro-2: QQ bot with checkin_enabled=False, active 5h reset in 4h45m (5m from pro-1!)
+        self.db.upsert_account({"id": "pro-2", "name": "Bot", "transport": "ssh", "enabled": True, "checkin_enabled": False})
+        # pro-3: auto-checkin ON, dormant (100% untouched) -> should be deferred by pro-1 (~40m wait)
+        self.db.upsert_account({"id": "pro-3", "name": "Pro #3", "transport": "wsl", "enabled": True, "checkin_enabled": True})
+
+        self.db.record_quota_snapshot(
+            "pro-1",
+            {"captured_at": t_now, "gemini_weekly_rem": 0.8, "gemini_weekly_reset": w_rst, "gemini_5h_rem": 0.9, "gemini_5h_reset": (now + timedelta(hours=4, minutes=40)).strftime("%Y-%m-%dT%H:%M:%SZ")},
+        )
+        self.db.record_quota_snapshot(
+            "pro-2",
+            {"captured_at": t_now, "gemini_weekly_rem": 0.9, "gemini_weekly_reset": w_rst, "gemini_5h_rem": 0.95, "gemini_5h_reset": (now + timedelta(hours=4, minutes=45)).strftime("%Y-%m-%dT%H:%M:%SZ")},
+        )
+        self.db.record_quota_snapshot(
+            "pro-3",
+            {"captured_at": t_now, "gemini_weekly_rem": 0.95, "gemini_weekly_reset": w_rst, "gemini_5h_rem": 1.0, "gemini_5h_reset": "1970-01-01T00:00:00Z"},
+        )
+
+        # Scheduler stagger check: pro-2 (checkin_enabled=False) alone must NOT defer pro-3 if pro-1 is disabled
+        dash = compute_dashboard_analytics(self.db, time_range="7d")
+        stag = dash["stagger_status"]
+        # Both pro-1 and pro-2 appear on visual timeline_slots, sorted by remaining_min
+        self.assertEqual([s["account_id"] for s in stag["timeline_slots"]], ["pro-1", "pro-2"])
+        # Because pro-2 has checkin_enabled=False, it does NOT create a fake cluster warning with pro-1!
+        self.assertFalse(stag["clustered"])
+        self.assertEqual(stag["active_5h_count"], 1)
+        # pro-3 is deferred by pro-1 (4h40m reset vs 5h00m proposed -> needs ~40m wait to clear 60m target gap)
+        a3 = next(a for a in dash["accounts"] if a["id"] == "pro-3")
+        self.assertTrue(bool(a3["stagger_wait_until"]))
+        from db import parse_iso
+        wait_dt = parse_iso(a3["stagger_wait_until"])
+        self.assertIsNotNone(wait_dt)
+        wait_min = (wait_dt - now).total_seconds() / 60.0
+        self.assertGreaterEqual(wait_min, 38.0)
+        self.assertLessEqual(wait_min, 43.0)
+
+        # Verify scheduler also ignores checkin_enabled=False when evaluating pro-3 vs pro-2 only
+        self.db.upsert_account({"id": "pro-1", "name": "Pro #1", "transport": "wsl", "enabled": False, "checkin_enabled": True})
+        self.assertFalse(self.sch._is_stagger_deferred("pro-3", now, {"stagger_enabled": True, "stagger_min_gap_min": 60}))
+
 
 class TestHttpServerEndpoints(unittest.TestCase):
     def setUp(self) -> None:
@@ -1702,6 +1751,23 @@ class TestHttpServerEndpoints(unittest.TestCase):
         code, bind_res = self._req("/api/local/bind", method="POST", body={"account_id": "pro-2"})
         self.assertEqual(code, 200)
         self.assertEqual(bind_res["local_host"]["active_account_id"], "pro-2")
+
+        # Dead duplicate POST-in-GET routes were removed and must cleanly return 404
+        with self.assertRaises(urllib.error.HTTPError) as cm_get:
+            self._req("/api/local/bind", method="GET")
+        self.assertEqual(cm_get.exception.code, 404)
+
+        # Theme sync endpoint accepts dark/light and notifies desktop callback
+        themes_seen = []
+        self.ctx.on_theme_change = lambda t: themes_seen.append(t)
+        code, t_res = self._req("/api/window/theme", method="POST", body={"theme": "light"})
+        self.assertEqual(code, 200)
+        self.assertEqual(t_res["theme"], "light")
+        self.assertEqual(themes_seen, ["light"])
+        code, t_res2 = self._req("/api/window/theme", method="POST", body={"theme": "dark"})
+        self.assertEqual(code, 200)
+        self.assertEqual(t_res2["theme"], "dark")
+        self.assertEqual(themes_seen, ["light", "dark"])
 
         # Test 3P pool query, current_5h window & JSON backup export
         code, dash3p = self._req("/api/dashboard?pool=3p")

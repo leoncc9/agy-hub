@@ -32,6 +32,7 @@ from PIL import Image
 
 from autostart import is_autostart_enabled, set_autostart_enabled
 from server import HubContext, get_app_data_db_path, get_bundle_dir, make_handler
+from wsl_proxy_bridge import close_all_wsl_proxy_bridges
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
@@ -70,8 +71,10 @@ def _try_wake_existing_instance(host: str, port: int) -> bool:
         return False
 
 
-def _apply_windows_dark_titlebar_and_icon_hwnd(hwnd: int, ico_path: Path | None) -> None:
-    """Apply Windows 10/11 immersive dark titlebar & custom icon directly to a known HWND."""
+def _apply_windows_dark_titlebar_and_icon_hwnd(
+    hwnd: int, ico_path: Path | None, dark: bool = True
+) -> None:
+    """Apply Windows 10/11 immersive titlebar theme & custom icon directly to a known HWND."""
     if sys.platform != "win32" or not hwnd:
         return
     try:
@@ -79,12 +82,12 @@ def _apply_windows_dark_titlebar_and_icon_hwnd(hwnd: int, ico_path: Path | None)
         dwmapi = ctypes.windll.dwmapi
 
         # DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (fallback 19 on older Win10)
-        val = ctypes.c_int(1)
+        val = ctypes.c_int(1 if dark else 0)
         dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
         dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(val), ctypes.sizeof(val))
 
-        # DWMWA_CAPTION_COLOR = 35 (COLORREF is 0x00BBGGRR -> #0c121c = 0x001c120c)
-        caption_color = ctypes.c_int(0x001C120C)
+        # DWMWA_CAPTION_COLOR = 35 (COLORREF 0x00BBGGRR: iOS dark #000000 / iOS light #F2F2F7)
+        caption_color = ctypes.c_int(0x00000000 if dark else 0x00F7F2F2)
         dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption_color), ctypes.sizeof(caption_color))
 
         if ico_path and ico_path.exists():
@@ -101,8 +104,10 @@ def _apply_windows_dark_titlebar_and_icon_hwnd(hwnd: int, ico_path: Path | None)
         pass
 
 
-def _apply_windows_dark_titlebar_and_icon(title: str, ico_path: Path | None) -> None:
-    """Apply Windows 10/11 immersive dark titlebar & custom icon to the native HWND."""
+def _apply_windows_dark_titlebar_and_icon(
+    title: str, ico_path: Path | None, dark: bool = True
+) -> None:
+    """Apply Windows 10/11 immersive titlebar theme & custom icon to the native HWND."""
     if sys.platform != "win32":
         return
     try:
@@ -113,7 +118,7 @@ def _apply_windows_dark_titlebar_and_icon(title: str, ico_path: Path | None) -> 
             if hwnd:
                 break
             time.sleep(0.1)
-        _apply_windows_dark_titlebar_and_icon_hwnd(hwnd, ico_path)
+        _apply_windows_dark_titlebar_and_icon_hwnd(hwnd, ico_path, dark=dark)
     except Exception:
         pass
 
@@ -177,7 +182,19 @@ class DesktopHubApp:
         self._hwnd: int = 0
         self._masked: bool = False
         self._initial_revealed: bool = False
+        self._is_dark_theme: bool = True
         self._reveal_lock = threading.Lock()
+
+    def _on_theme_change(self, theme: str) -> None:
+        self._is_dark_theme = theme != "light"
+        if self._hwnd:
+            _apply_windows_dark_titlebar_and_icon_hwnd(
+                self._hwnd, _get_ico_path(), dark=self._is_dark_theme
+            )
+        else:
+            _apply_windows_dark_titlebar_and_icon(
+                WINDOW_TITLE, _get_ico_path(), dark=self._is_dark_theme
+            )
 
     def _mask_window(self, hwnd: int, alpha: int = 1) -> None:
         if not hwnd or sys.platform != "win32":
@@ -218,7 +235,7 @@ class DesktopHubApp:
             self._initial_revealed = True
         self._unmask_window()
         if self._hwnd:
-            _apply_windows_dark_titlebar_and_icon_hwnd(self._hwnd, _get_ico_path())
+            _apply_windows_dark_titlebar_and_icon_hwnd(self._hwnd, _get_ico_path(), dark=self._is_dark_theme)
             _bring_window_to_front(WINDOW_TITLE, self._hwnd)
         else:
             _bring_window_to_front(WINDOW_TITLE)
@@ -264,7 +281,7 @@ class DesktopHubApp:
         except Exception:
             pass
         if self._hwnd:
-            _apply_windows_dark_titlebar_and_icon_hwnd(self._hwnd, _get_ico_path())
+            _apply_windows_dark_titlebar_and_icon_hwnd(self._hwnd, _get_ico_path(), dark=self._is_dark_theme)
             _bring_window_to_front(WINDOW_TITLE, self._hwnd)
         else:
             _bring_window_to_front(WINDOW_TITLE)
@@ -303,25 +320,9 @@ class DesktopHubApp:
         def _run() -> None:
             if not self.ctx:
                 return
-            lstate = self.ctx.db.get_local_host_state()
-            active_local_id = "" if lstate.get("switch_suspected") else (lstate.get("active_account_id") or "")
-            enabled = [
-                a
-                for a in self.ctx.db.list_accounts()
-                if a["enabled"]
-                and a["checkin_enabled"]
-                and (a["transport"] in ("wsl", "ssh", "docker", "instabox", "http_pull") or a["id"] == active_local_id)
-            ]
-            done = 0
-            skipped = 0
-            for acc in enabled:
-                res = self.ctx.scheduler.checkin_account(
-                    acc["id"], trigger_type="manual", pool_group="gemini", force=False
-                )
-                if res.get("skipped"):
-                    skipped += 1
-                elif res.get("ok"):
-                    done += 1
+            results = self.ctx.scheduler.checkin_all_eligible(force=False, pool_group="gemini")
+            done = sum(1 for r in results if r.get("ok") and not r.get("skipped"))
+            skipped = sum(1 for r in results if r.get("skipped"))
             self._notify("一键补签完成", f"触发 {done} 个未激活号，跳过 {skipped} 个运行中账号")
             self._refresh_tray_tooltip()
 
@@ -357,6 +358,7 @@ class DesktopHubApp:
         self._stop_tooltip_event.set()
         if self.ctx:
             self.ctx.scheduler.stop()
+        close_all_wsl_proxy_bridges()
         if self.server:
             try:
                 self.server.shutdown()
@@ -434,6 +436,7 @@ class DesktopHubApp:
             desktop_mode=True,
             on_show_window=self.show_window,
             on_window_ready=self._reveal_initial_window,
+            on_theme_change=self._on_theme_change,
             on_checkin_event=self._on_checkin_event,
             on_alert_event=self._on_alert_event,
         )
@@ -469,7 +472,7 @@ class DesktopHubApp:
             width=1320,
             height=880,
             min_size=(940, 640),
-            background_color="#0c121c",
+            background_color="#000000",
             hidden=self.start_minimized,
             text_select=True,
         )
@@ -521,6 +524,7 @@ class DesktopHubApp:
             self._stop_tooltip_event.set()
             if self.ctx:
                 self.ctx.scheduler.stop()
+            close_all_wsl_proxy_bridges()
             if self.server:
                 try:
                     self.server.shutdown()

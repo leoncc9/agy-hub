@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from db import parse_iso, utc_now_iso
 from pricing import compute_turn_cost_usd
 from win_hidden_exec import run_on_hidden_desktop
 from wsl_proxy_bridge import (
+    _resolve_wsl_exe,
     get_wsl_proxy_url,
     invalidate_wsl_proxy_bridge,
     is_wsl_proxy_bridge_alive,
@@ -44,22 +46,6 @@ def _popen_kwargs() -> dict[str, Any]:
         si.wShowWindow = subprocess.SW_HIDE
         kwargs["startupinfo"] = si
     return kwargs
-
-
-def _resolve_wsl_exe(exe: str = "wsl.exe") -> str:
-    """Prefer modern Store/MSI WSL binary directly over the System32 forwarding stub.
-
-    Invoking C:\\Windows\\System32\\wsl.exe spawns a child C:\\Program Files\\WSL\\wsl.exe,
-    which can briefly flash a console window on WSL VM cold-start from GUI apps.
-    """
-    if sys.platform == "win32" and exe.lower() in ("wsl", "wsl.exe"):
-        for base in (os.environ.get("ProgramFiles"), r"C:\Program Files"):
-            if not base:
-                continue
-            cand = Path(base) / "WSL" / "wsl.exe"
-            if cand.is_file():
-                return str(cand)
-    return exe
 
 
 def _extract_json_object(stdout: str) -> dict[str, Any]:
@@ -649,6 +635,48 @@ def _linux_agy_prefix(agy_bin: str) -> str:
     return f'{env_guard} PATH="$HOME/.local/bin:$HOME/.agy/bin:/usr/local/bin:/usr/bin:/bin"; {shlex.quote(b)}'
 
 
+def _run_remote_agy(
+    transport: str,
+    cfg: dict[str, Any],
+    agy_bin: str,
+    agy_args: str,
+    timeout: int,
+    *,
+    retry_transient_any_rc: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Execute a remote `agy` CLI command with WSL proxy-bridge recovery and safe transient retry."""
+    proxy_prefix = _wsl_proxy_env_prefix(cfg) if transport == "wsl" else ""
+    remote_cmd = f"{proxy_prefix}{_linux_agy_prefix(agy_bin)} {agy_args}"
+    cmd = _build_remote_wrapper(transport, cfg, remote_cmd)
+    proc = _run_subprocess(cmd, timeout=timeout)
+    if proc.returncode == 0:
+        return proc
+
+    err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+    distro = (cfg.get("wsl_distro") or "").strip()
+    if (
+        transport == "wsl"
+        and proxy_prefix
+        and (_is_proxy_bridge_error(err) or not is_wsl_proxy_bridge_alive(distro))
+    ):
+        invalidate_wsl_proxy_bridge(distro)
+        proxy_prefix = _wsl_proxy_env_prefix(cfg)
+        remote_cmd = f"{proxy_prefix}{_linux_agy_prefix(agy_bin)} {agy_args}"
+        cmd = _build_remote_wrapper(transport, cfg, remote_cmd)
+        return _run_subprocess(cmd, timeout=timeout)
+
+    should_retry = (
+        _is_transient_network_error(err)
+        if retry_transient_any_rc
+        else (transport == "ssh" and proc.returncode == 255 and _is_transient_network_error(err))
+    )
+    if should_retry:
+        # For check-ins, OpenSSH exit code 255 guarantees transport failed before remote agy ran
+        time.sleep(1.5)
+        return _run_subprocess(cmd, timeout=timeout)
+    return proc
+
+
 def fetch_account_usage(account: dict[str, Any], timeout: int = 60) -> dict[str, Any]:
     """Fetch live quota snapshot for an account via its configured official transport."""
     transport = account.get("transport", "local_only")
@@ -673,29 +701,10 @@ def fetch_account_usage(account: dict[str, Any], timeout: int = 60) -> dict[str,
 
     if transport == "local":
         return fetch_local_usage(agy_bin=agy_bin, timeout=timeout)
-    else:
-        proxy_prefix = _wsl_proxy_env_prefix(cfg) if transport == "wsl" else ""
-        remote_cmd = f"{proxy_prefix}{_linux_agy_prefix(agy_bin)} usage --json"
-        cmd = _build_remote_wrapper(transport, cfg, remote_cmd)
-        proc = _run_subprocess(cmd, timeout=timeout)
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-            distro = (cfg.get("wsl_distro") or "").strip()
-            bridge_broken = (
-                transport == "wsl"
-                and bool(proxy_prefix)
-                and (_is_proxy_bridge_error(err) or not is_wsl_proxy_bridge_alive(distro))
-            )
-            if bridge_broken:
-                invalidate_wsl_proxy_bridge(distro)
-                proxy_prefix = _wsl_proxy_env_prefix(cfg)
-                remote_cmd = f"{proxy_prefix}{_linux_agy_prefix(agy_bin)} usage --json"
-                cmd = _build_remote_wrapper(transport, cfg, remote_cmd)
-                proc = _run_subprocess(cmd, timeout=timeout)
-            elif _is_transient_network_error(err):
-                time.sleep(1.5)
-                proc = _run_subprocess(cmd, timeout=timeout)
 
+    proc = _run_remote_agy(
+        transport, cfg, agy_bin, "usage --json", timeout=timeout, retry_transient_any_rc=True
+    )
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
         raise RuntimeError(_format_agy_error(f"agy usage failed ({transport})", err))
@@ -724,8 +733,6 @@ def fetch_account_transcripts(
             return []
         token = (cfg.get("agent_token") or "").strip()
         qs = f"?since={urllib.parse.quote(since_ts)}" if since_ts else ""
-        import urllib.parse
-
         try:
             payload = _http_json_request(
                 f"{base_url}/transcripts{qs}", method="GET", token=token, timeout=timeout
@@ -763,6 +770,23 @@ def fetch_account_transcripts(
     return _hydrate_remote_tuples(tuples, pricing_rules)
 
 
+def _summarize_checkin_usage(
+    payload: dict[str, Any],
+    model: str,
+    duration: float,
+    pricing_rules: dict[str, Any] | None,
+) -> tuple[int, float, float]:
+    usage = payload.get("usage") or {}
+    in_t = int(usage.get("input_tokens") or 0)
+    ca_t = int(usage.get("cache_read_tokens") or 0)
+    out_t = int(usage.get("output_tokens") or 0) + int(usage.get("thinking_tokens") or 0)
+    # In agy -p JSON, input_tokens includes cache_read_tokens; avoid double counting
+    fresh_in = max(0, in_t - ca_t) if in_t >= ca_t else in_t
+    _, _, cost = compute_turn_cost_usd(model, utc_now_iso(), fresh_in, ca_t, out_t, pricing_rules)
+    total_tokens = int(usage.get("total_tokens") or (fresh_in + ca_t + out_t))
+    return total_tokens, cost, float(payload.get("duration_seconds") or duration)
+
+
 def trigger_account_checkin(
     account: dict[str, Any],
     model: str = "gemini-4-hydrogen-low",
@@ -795,16 +819,12 @@ def trigger_account_checkin(
             timeout=timeout + 15,
         )
         duration = round(time.monotonic() - t0, 2)
-        usage = payload.get("usage") or {}
-        in_t = int(usage.get("input_tokens") or 0)
-        ca_t = int(usage.get("cache_read_tokens") or 0)
-        out_t = int(usage.get("output_tokens") or 0) + int(usage.get("thinking_tokens") or 0)
-        _, _, cost = compute_turn_cost_usd(model, utc_now_iso(), max(0, in_t - ca_t), ca_t, out_t, pricing_rules)
+        total_tokens, cost, duration_sec = _summarize_checkin_usage(payload, model, duration, pricing_rules)
         return {
             "status": "success" if payload.get("status", "SUCCESS") == "SUCCESS" else "error",
-            "tokens_used": int(usage.get("total_tokens") or (in_t + out_t)),
+            "tokens_used": total_tokens,
             "cost_usd": cost,
-            "duration_sec": float(payload.get("duration_seconds") or duration),
+            "duration_sec": duration_sec,
             "message": str(payload.get("response") or payload.get("error") or "OK").strip()[:300],
             "raw": payload,
         }
@@ -825,32 +845,13 @@ def trigger_account_checkin(
         ]
         proc = _run_subprocess(cmd, timeout=timeout + 20)
     else:
-        proxy_prefix = _wsl_proxy_env_prefix(cfg) if transport == "wsl" else ""
-        remote_cmd = (
-            f"{proxy_prefix}{_linux_agy_prefix(agy_bin)} -p {shlex.quote(prompt)} "
-            f"--model {shlex.quote(model)} --disable-slash-commands "
-            f"--output-format json --print-timeout {int(timeout)}s"
+        agy_args = (
+            f"-p {shlex.quote(prompt)} --model {shlex.quote(model)} "
+            f"--disable-slash-commands --output-format json --print-timeout {int(timeout)}s"
         )
-        cmd = _build_remote_wrapper(transport, cfg, remote_cmd)
-        proc = _run_subprocess(cmd, timeout=timeout + 20)
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "").strip()
-            if transport == "wsl" and proxy_prefix:
-                distro = (cfg.get("wsl_distro") or "").strip()
-                if _is_proxy_bridge_error(err) or not is_wsl_proxy_bridge_alive(distro):
-                    invalidate_wsl_proxy_bridge(distro)
-                    proxy_prefix = _wsl_proxy_env_prefix(cfg)
-                    remote_cmd = (
-                        f"{proxy_prefix}{_linux_agy_prefix(agy_bin)} -p {shlex.quote(prompt)} "
-                        f"--model {shlex.quote(model)} --disable-slash-commands "
-                        f"--output-format json --print-timeout {int(timeout)}s"
-                    )
-                    cmd = _build_remote_wrapper(transport, cfg, remote_cmd)
-                    proc = _run_subprocess(cmd, timeout=timeout + 20)
-            elif transport == "ssh" and proc.returncode == 255 and _is_transient_network_error(err):
-                # OpenSSH exit code 255 guarantees transport failed before remote agy ran; safe to retry once
-                time.sleep(1.5)
-                proc = _run_subprocess(cmd, timeout=timeout + 20)
+        proc = _run_remote_agy(
+            transport, cfg, agy_bin, agy_args, timeout=timeout + 20, retry_transient_any_rc=False
+        )
 
     duration = round(time.monotonic() - t0, 2)
     if proc.returncode != 0:
@@ -862,21 +863,12 @@ def trigger_account_checkin(
     if status and status != "SUCCESS":
         raise RuntimeError(payload.get("error") or f"agy check-in status={status}")
 
-    usage = payload.get("usage") or {}
-    in_t = int(usage.get("input_tokens") or 0)
-    ca_t = int(usage.get("cache_read_tokens") or 0)
-    out_t = int(usage.get("output_tokens") or 0)
-    think_t = int(usage.get("thinking_tokens") or 0)
-    # In agy -p JSON, input_tokens includes cache_read_tokens; avoid double counting
-    fresh_in = max(0, in_t - ca_t) if in_t >= ca_t else in_t
-    total_out = out_t + think_t
-    _, _, cost = compute_turn_cost_usd(model, utc_now_iso(), fresh_in, ca_t, total_out, pricing_rules)
-    total_tokens = int(usage.get("total_tokens") or (fresh_in + ca_t + total_out))
+    total_tokens, cost, duration_sec = _summarize_checkin_usage(payload, model, duration, pricing_rules)
     return {
         "status": "success",
         "tokens_used": total_tokens,
         "cost_usd": cost,
-        "duration_sec": float(payload.get("duration_seconds") or duration),
+        "duration_sec": duration_sec,
         "message": str(payload.get("response") or "OK").strip()[:300],
         "raw": payload,
     }

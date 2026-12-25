@@ -28,8 +28,6 @@ def is_autostart_enabled() -> bool:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_READ) as key:
             val, _ = winreg.QueryValueEx(key, APP_VALUE_NAME)
             return bool(str(val).strip())
-    except FileNotFoundError:
-        return False
     except OSError:
         return False
 

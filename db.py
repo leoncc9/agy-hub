@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import secrets
 import sqlite3
 import threading
@@ -169,6 +168,40 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "pricing_rules": DEFAULT_PRICING_RULES,
 }
 
+_QUOTA_POOLS: tuple[tuple[str, str, str], ...] = (
+    ("gemini_weekly", "gemini_weekly_rem", "gemini_weekly_reset"),
+    ("gemini_5h", "gemini_5h_rem", "gemini_5h_reset"),
+    ("p3_weekly", "p3_weekly_rem", "p3_weekly_reset"),
+    ("p3_5h", "p3_5h_rem", "p3_5h_reset"),
+)
+
+_INSERT_USAGE_EVENT_SQL = """
+    INSERT OR IGNORE INTO usage_events (
+        account_id, source_key, conversation_id, ts,
+        model, model_family, pool_group,
+        input_tokens, cache_read_tokens, output_tokens, cost_usd
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+
+def _default_local_host_state(active_account_id: str = "", switched_at: str = "") -> dict[str, Any]:
+    return {
+        "active_account_id": active_account_id,
+        "match_method": "initial",
+        "detected_email": "",
+        "plan_tier": "Pro",
+        "agy_bin": "agy",
+        "brain_dir": default_brain_dir(),
+        "last_sync_at": "",
+        "last_sync_status": "ready",
+        "last_sync_error": "",
+        "last_snapshot": None,
+        "switch_suspected": False,
+        "pending_snapshot": None,
+        "switch_reason": "",
+        "switched_at": switched_at,
+    }
+
 
 class Database:
     """Thread-safe SQLite wrapper."""
@@ -184,7 +217,6 @@ class Database:
     def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         try:
             yield conn
@@ -197,6 +229,7 @@ class Database:
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS accounts (
@@ -238,6 +271,8 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_qsnap_acc_ts
                     ON quota_snapshots(account_id, captured_at);
+                CREATE INDEX IF NOT EXISTS idx_qsnap_acc_id
+                    ON quota_snapshots(account_id, id);
 
                 CREATE TABLE IF NOT EXISTS quota_deltas (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -253,6 +288,8 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_qdelta_acc_pool_ts
                     ON quota_deltas(account_id, pool, to_ts);
+                CREATE INDEX IF NOT EXISTS idx_qdelta_acc_pool_reset_ts
+                    ON quota_deltas(account_id, pool, reset_detected, to_ts);
 
                 CREATE TABLE IF NOT EXISTS usage_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -272,6 +309,12 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_uevents_acc_pool_ts
                     ON usage_events(account_id, pool_group, ts);
+                CREATE INDEX IF NOT EXISTS idx_uevents_pool_ts
+                    ON usage_events(pool_group, ts);
+                CREATE INDEX IF NOT EXISTS idx_uevents_acc_ts
+                    ON usage_events(account_id, ts);
+                CREATE INDEX IF NOT EXISTS idx_uevents_source_key
+                    ON usage_events(source_key);
 
                 CREATE TABLE IF NOT EXISTS checkin_logs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -294,6 +337,10 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_clogs_acc_ts
                     ON checkin_logs(account_id, started_at);
+                CREATE INDEX IF NOT EXISTS idx_clogs_acc_pool_ts
+                    ON checkin_logs(account_id, pool_group, started_at);
+                CREATE INDEX IF NOT EXISTS idx_clogs_started_at
+                    ON checkin_logs(started_at);
 
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
@@ -421,22 +468,7 @@ class Database:
                     )
 
             # Seed default local host state (decoupled from any fixed slot)
-            default_local_state = {
-                "active_account_id": "pro-1",
-                "match_method": "initial",
-                "detected_email": "",
-                "plan_tier": "Pro",
-                "agy_bin": "agy",
-                "brain_dir": default_brain_dir(),
-                "last_sync_at": "",
-                "last_sync_status": "ready",
-                "last_sync_error": "",
-                "last_snapshot": None,
-                "switch_suspected": False,
-                "pending_snapshot": None,
-                "switch_reason": "",
-                "switched_at": now,
-            }
+            default_local_state = _default_local_host_state(active_account_id="pro-1", switched_at=now)
             conn.execute(
                 "INSERT OR IGNORE INTO settings(key, value) VALUES ('local_host_state', ?)",
                 (json.dumps(default_local_state, ensure_ascii=False),),
@@ -470,9 +502,9 @@ class Database:
 
     # ---- Settings ----
 
-    def get_all_settings(self) -> dict[str, Any]:
-        with self._lock, self._connect() as conn:
-            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+    @staticmethod
+    def _read_all_settings_conn(conn: sqlite3.Connection) -> dict[str, Any]:
+        rows = conn.execute("SELECT key, value FROM settings").fetchall()
         result = dict(DEFAULT_SETTINGS)
         for r in rows:
             try:
@@ -480,6 +512,10 @@ class Database:
             except json.JSONDecodeError:
                 result[r["key"]] = r["value"]
         return result
+
+    def get_all_settings(self) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            return self._read_all_settings_conn(conn)
 
     def get_setting(self, key: str, default: Any = None) -> Any:
         with self._lock, self._connect() as conn:
@@ -499,7 +535,7 @@ class Database:
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     (k, json.dumps(v, ensure_ascii=False)),
                 )
-        return self.get_all_settings()
+            return self._read_all_settings_conn(conn)
 
     # ---- Accounts ----
 
@@ -514,12 +550,15 @@ class Database:
         d["checkin_3p_enabled"] = bool(d["checkin_3p_enabled"])
         return d
 
+    def _list_accounts_conn(self, conn: sqlite3.Connection) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            "SELECT * FROM accounts ORDER BY sort_order ASC, created_at ASC"
+        ).fetchall()
+        return [self._row_to_account(r) for r in rows]
+
     def list_accounts(self) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM accounts ORDER BY sort_order ASC, created_at ASC"
-            ).fetchall()
-        return [self._row_to_account(r) for r in rows]
+            return self._list_accounts_conn(conn)
 
     def get_account(self, account_id: str) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
@@ -527,25 +566,25 @@ class Database:
         return self._row_to_account(row) if row else None
 
     def upsert_account(self, data: dict[str, Any]) -> dict[str, Any]:
-        acc_id = (data.get("id") or "").strip()
-        if not acc_id:
-            acc_id = f"pro-{secrets.token_hex(3)}"
-        existing = self.get_account(acc_id)
+        acc_id = (data.get("id") or "").strip() or f"pro-{secrets.token_hex(3)}"
         now = utc_now_iso()
 
-        name = (data.get("name") or (existing["name"] if existing else acc_id)).strip()
-        email = (data.get("email") if "email" in data else (existing["email"] if existing else "")).strip()
-        tier = (data.get("tier") if "tier" in data else (existing["tier"] if existing else "Pro")).strip()
-        transport = (data.get("transport") if "transport" in data else (existing["transport"] if existing else "local")).strip()
-        tcfg = data.get("transport_config") if "transport_config" in data else (existing["transport_config"] if existing else {})
-        enabled = int(bool(data["enabled"])) if "enabled" in data else int(existing["enabled"] if existing else True)
-        checkin_enabled = int(bool(data["checkin_enabled"])) if "checkin_enabled" in data else int(existing["checkin_enabled"] if existing else True)
-        checkin_model = (data.get("checkin_model") or (existing["checkin_model"] if existing else "gemini-4-hydrogen-low")).strip()
-        checkin_3p_enabled = int(bool(data["checkin_3p_enabled"])) if "checkin_3p_enabled" in data else int(existing["checkin_3p_enabled"] if existing else False)
-        checkin_3p_model = (data.get("checkin_3p_model") or (existing["checkin_3p_model"] if existing else "claude-sonnet-5-5-low")).strip()
-        sort_order = int(data["sort_order"]) if "sort_order" in data else int(existing["sort_order"] if existing else 99)
-
         with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM accounts WHERE id = ?", (acc_id,)).fetchone()
+            existing = self._row_to_account(row) if row else None
+
+            name = (data.get("name") or (existing["name"] if existing else acc_id)).strip()
+            email = (data.get("email") if "email" in data else (existing["email"] if existing else "")).strip()
+            tier = (data.get("tier") if "tier" in data else (existing["tier"] if existing else "Pro")).strip()
+            transport = (data.get("transport") if "transport" in data else (existing["transport"] if existing else "local")).strip()
+            tcfg = data.get("transport_config") if "transport_config" in data else (existing["transport_config"] if existing else {})
+            enabled = int(bool(data["enabled"])) if "enabled" in data else int(existing["enabled"] if existing else True)
+            checkin_enabled = int(bool(data["checkin_enabled"])) if "checkin_enabled" in data else int(existing["checkin_enabled"] if existing else True)
+            checkin_model = (data.get("checkin_model") or (existing["checkin_model"] if existing else "gemini-4-hydrogen-low")).strip()
+            checkin_3p_enabled = int(bool(data["checkin_3p_enabled"])) if "checkin_3p_enabled" in data else int(existing["checkin_3p_enabled"] if existing else False)
+            checkin_3p_model = (data.get("checkin_3p_model") or (existing["checkin_3p_model"] if existing else "claude-sonnet-5-5-low")).strip()
+            sort_order = int(data["sort_order"]) if "sort_order" in data else int(existing["sort_order"] if existing else 99)
+
             if existing:
                 conn.execute(
                     """
@@ -578,7 +617,8 @@ class Database:
                         "ready" if enabled else "unconfigured", sort_order, now,
                     ),
                 )
-        return self.get_account(acc_id)  # type: ignore[return-value]
+            saved_row = conn.execute("SELECT * FROM accounts WHERE id = ?", (acc_id,)).fetchone()
+            return self._row_to_account(saved_row)  # type: ignore[arg-type]
 
     def delete_account(self, account_id: str) -> bool:
         with self._lock, self._connect() as conn:
@@ -621,8 +661,8 @@ class Database:
             return {
                 "exported_at": utc_now_iso(),
                 "version": 2,
-                "settings": self.get_all_settings(),
-                "accounts": self.list_accounts(),
+                "settings": self._read_all_settings_conn(conn),
+                "accounts": self._list_accounts_conn(conn),
                 "local_sessions": [dict(r) for r in conn.execute("SELECT * FROM local_sessions ORDER BY id ASC").fetchall()],
                 "quota_snapshots": [dict(r) for r in conn.execute("SELECT * FROM quota_snapshots ORDER BY id ASC").fetchall()],
                 "quota_deltas": [dict(r) for r in conn.execute("SELECT * FROM quota_deltas ORDER BY id ASC").fetchall()],
@@ -667,12 +707,55 @@ class Database:
             ).fetchall()
         return {r["account_id"]: dict(r) for r in rows}
 
+    @staticmethod
+    def _insert_snapshot_deltas_conn(
+        conn: sqlite3.Connection,
+        account_id: str,
+        prev: dict[str, Any],
+        curr: dict[str, Any],
+        curr_captured_at: str,
+    ) -> int:
+        inserted = 0
+        for pool_name, rem_col, reset_col in _QUOTA_POOLS:
+            p_rem = prev.get(rem_col)
+            c_rem = curr.get(rem_col)
+            res = compute_pool_delta(
+                p_rem, c_rem, prev.get(reset_col) or "", curr.get(reset_col) or ""
+            )
+            if res is not None:
+                delta, reset_detected = res
+                conn.execute(
+                    """
+                    INSERT INTO quota_deltas (
+                        account_id, pool, from_ts, to_ts,
+                        delta_fraction, prev_rem, curr_rem, reset_detected
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        account_id,
+                        pool_name,
+                        prev["captured_at"],
+                        curr_captured_at,
+                        delta,
+                        float(p_rem),
+                        float(c_rem),
+                        int(reset_detected),
+                    ),
+                )
+                inserted += 1
+        return inserted
+
     def record_quota_snapshot(self, account_id: str, snapshot: dict[str, Any]) -> dict[str, Any]:
         """Insert a quota snapshot and automatically compute positive consumption deltas."""
         captured_at = snapshot.get("captured_at") or utc_now_iso()
-        prev = self.get_latest_snapshot(account_id)
 
         with self._lock, self._connect() as conn:
+            prev_row = conn.execute(
+                "SELECT * FROM quota_snapshots WHERE account_id=? ORDER BY captured_at DESC, id DESC LIMIT 1",
+                (account_id,),
+            ).fetchone()
+            prev = dict(prev_row) if prev_row else None
+
             cur = conn.execute(
                 """
                 INSERT INTO quota_snapshots (
@@ -701,38 +784,7 @@ class Database:
             snap_id = cur.lastrowid
 
             if prev is not None:
-                pools = [
-                    ("gemini_weekly", "gemini_weekly_rem", "gemini_weekly_reset"),
-                    ("gemini_5h", "gemini_5h_rem", "gemini_5h_reset"),
-                    ("p3_weekly", "p3_weekly_rem", "p3_weekly_reset"),
-                    ("p3_5h", "p3_5h_rem", "p3_5h_reset"),
-                ]
-                for pool_name, rem_col, reset_col in pools:
-                    p_rem = prev.get(rem_col)
-                    c_rem = snapshot.get(rem_col)
-                    p_rst = prev.get(reset_col) or ""
-                    c_rst = snapshot.get(reset_col) or ""
-                    res = compute_pool_delta(p_rem, c_rem, p_rst, c_rst)
-                    if res is not None:
-                        delta, reset_detected = res
-                        conn.execute(
-                            """
-                            INSERT INTO quota_deltas (
-                                account_id, pool, from_ts, to_ts,
-                                delta_fraction, prev_rem, curr_rem, reset_detected
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                account_id,
-                                pool_name,
-                                prev["captured_at"],
-                                captured_at,
-                                delta,
-                                float(p_rem),
-                                float(c_rem),
-                                int(reset_detected),
-                            ),
-                        )
+                self._insert_snapshot_deltas_conn(conn, account_id, prev, snapshot, captured_at)
 
         saved = dict(snapshot)
         saved["id"] = snap_id
@@ -740,14 +792,8 @@ class Database:
         saved["captured_at"] = captured_at
         return saved
 
-    @staticmethod
-    def _rebuild_quota_deltas_conn(conn: sqlite3.Connection) -> int:
-        pools = [
-            ("gemini_weekly", "gemini_weekly_rem", "gemini_weekly_reset"),
-            ("gemini_5h", "gemini_5h_rem", "gemini_5h_reset"),
-            ("p3_weekly", "p3_weekly_rem", "p3_weekly_reset"),
-            ("p3_5h", "p3_5h_rem", "p3_5h_reset"),
-        ]
+    @classmethod
+    def _rebuild_quota_deltas_conn(cls, conn: sqlite3.Connection) -> int:
         inserted = 0
         conn.execute("DELETE FROM quota_deltas")
         acc_ids = [
@@ -762,33 +808,7 @@ class Database:
             for idx in range(1, len(snaps)):
                 prev = dict(snaps[idx - 1])
                 curr = dict(snaps[idx])
-                for pool_name, rem_col, reset_col in pools:
-                    p_rem = prev.get(rem_col)
-                    c_rem = curr.get(rem_col)
-                    res = compute_pool_delta(
-                        p_rem, c_rem, prev.get(reset_col) or "", curr.get(reset_col) or ""
-                    )
-                    if res is not None:
-                        delta, reset_detected = res
-                        conn.execute(
-                            """
-                            INSERT INTO quota_deltas (
-                                account_id, pool, from_ts, to_ts,
-                                delta_fraction, prev_rem, curr_rem, reset_detected
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                aid,
-                                pool_name,
-                                prev["captured_at"],
-                                curr["captured_at"],
-                                delta,
-                                float(p_rem),
-                                float(c_rem),
-                                int(reset_detected),
-                            ),
-                        )
-                        inserted += 1
+                inserted += cls._insert_snapshot_deltas_conn(conn, aid, prev, curr, curr["captured_at"])
         return inserted
 
     def rebuild_quota_deltas(self) -> int:
@@ -820,16 +840,7 @@ class Database:
         ]
         with self._lock, self._connect() as conn:
             before = conn.total_changes
-            conn.executemany(
-                """
-                INSERT OR IGNORE INTO usage_events (
-                    account_id, source_key, conversation_id, ts,
-                    model, model_family, pool_group,
-                    input_tokens, cache_read_tokens, output_tokens, cost_usd
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                rows,
-            )
+            conn.executemany(_INSERT_USAGE_EVENT_SQL, rows)
             return conn.total_changes - before
 
     def get_latest_usage_event_ts(self, account_id: str | None = None) -> str:
@@ -846,8 +857,6 @@ class Database:
 
     def recompute_all_event_costs(self, pricing_rules: dict[str, Any]) -> int:
         """Recompute cost_usd for all stored usage events when pricing rules change."""
-        from pricing import compute_turn_cost_usd
-
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "SELECT id, model, ts, input_tokens, cache_read_tokens, output_tokens FROM usage_events"
@@ -946,30 +955,25 @@ class Database:
     # ---- Local Host State & Session Ownership ----
 
     def get_local_host_state(self) -> dict[str, Any]:
-        default_state = {
-            "active_account_id": "",
-            "match_method": "initial",
-            "detected_email": "",
-            "plan_tier": "Pro",
-            "agy_bin": "agy",
-            "brain_dir": default_brain_dir(),
-            "last_sync_at": "",
-            "last_sync_status": "ready",
-            "last_sync_error": "",
-            "last_snapshot": None,
-            "switch_suspected": False,
-            "pending_snapshot": None,
-            "switch_reason": "",
-            "switched_at": "",
-        }
-        stored = self.get_setting("local_host_state", {})
-        if isinstance(stored, dict):
-            default_state.update(stored)
-        # Ensure active_account_id still exists
-        aid = default_state.get("active_account_id")
-        if aid and not self.get_account(aid):
-            accs = self.list_accounts()
-            default_state["active_account_id"] = accs[0]["id"] if accs else ""
+        default_state = _default_local_host_state()
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'local_host_state'").fetchone()
+            if row:
+                try:
+                    stored = json.loads(row["value"])
+                    if isinstance(stored, dict):
+                        default_state.update(stored)
+                except json.JSONDecodeError:
+                    pass
+            # Ensure active_account_id still exists
+            aid = default_state.get("active_account_id")
+            if aid:
+                exists = conn.execute("SELECT 1 FROM accounts WHERE id = ?", (aid,)).fetchone()
+                if not exists:
+                    first = conn.execute(
+                        "SELECT id FROM accounts ORDER BY sort_order ASC, created_at ASC LIMIT 1"
+                    ).fetchone()
+                    default_state["active_account_id"] = first["id"] if first else ""
         return default_state
 
     def update_local_host_state(self, updates: dict[str, Any]) -> dict[str, Any]:
@@ -1109,9 +1113,17 @@ class Database:
             sessions = conn.execute(
                 "SELECT account_id, started_at, ended_at FROM local_sessions ORDER BY started_at ASC, id ASC"
             ).fetchall()
-            existing_keys = {
-                r[0] for r in conn.execute("SELECT source_key FROM usage_events").fetchall()
-            }
+            # Probe only candidate source_keys in batches via idx_uevents_source_key instead of scanning all rows
+            candidate_keys = list({e["source_key"] for e in events})
+            existing_keys: set[str] = set()
+            for offset in range(0, len(candidate_keys), 500):
+                batch = candidate_keys[offset : offset + 500]
+                ph = ",".join("?" * len(batch))
+                for r in conn.execute(
+                    f"SELECT source_key FROM usage_events WHERE source_key IN ({ph})",
+                    batch,
+                ).fetchall():
+                    existing_keys.add(r[0])
 
             def _owner_for_ts(ts: str) -> str:
                 chosen = fallback_account_id
@@ -1147,16 +1159,7 @@ class Database:
             if not to_insert:
                 return 0
             before = conn.total_changes
-            conn.executemany(
-                """
-                INSERT OR IGNORE INTO usage_events (
-                    account_id, source_key, conversation_id, ts,
-                    model, model_family, pool_group,
-                    input_tokens, cache_read_tokens, output_tokens, cost_usd
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                to_insert,
-            )
+            conn.executemany(_INSERT_USAGE_EVENT_SQL, to_insert)
             return conn.total_changes - before
 
     # ---- Query helpers for analytics ----

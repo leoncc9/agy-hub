@@ -42,34 +42,25 @@ def build_webhook_request(
     kind = detect_webhook_type(url, webhook_type)
     full_text = f"[{title}]\n{message}"
 
-    if kind == "feishu":
-        payload = {"msg_type": "text", "content": {"text": full_text}}
-        return url, json.dumps(payload, ensure_ascii=False).encode("utf-8"), {"Content-Type": "application/json"}
-
-    if kind == "dingtalk":
-        payload = {"msgtype": "text", "text": {"content": full_text}}
-        return url, json.dumps(payload, ensure_ascii=False).encode("utf-8"), {"Content-Type": "application/json"}
-
-    if kind == "wecom":
-        payload = {"msgtype": "text", "text": {"content": full_text}}
-        return url, json.dumps(payload, ensure_ascii=False).encode("utf-8"), {"Content-Type": "application/json"}
-
-    if kind == "telegram":
-        payload: dict[str, Any] = {"text": full_text}
-        if telegram_chat_id:
-            payload["chat_id"] = telegram_chat_id
-        return url, json.dumps(payload, ensure_ascii=False).encode("utf-8"), {"Content-Type": "application/json"}
-
     if kind == "serverchan":
         form = urllib.parse.urlencode({"title": title, "desp": message}).encode("utf-8")
         return url, form, {"Content-Type": "application/x-www-form-urlencoded"}
 
-    payload = {
-        "source": "AntigravityProHub",
-        "level": level,
-        "title": title,
-        "message": message,
-    }
+    if kind == "feishu":
+        payload: dict[str, Any] = {"msg_type": "text", "content": {"text": full_text}}
+    elif kind in ("dingtalk", "wecom"):
+        payload = {"msgtype": "text", "text": {"content": full_text}}
+    elif kind == "telegram":
+        payload = {"text": full_text}
+        if telegram_chat_id:
+            payload["chat_id"] = telegram_chat_id
+    else:
+        payload = {
+            "source": "AntigravityProHub",
+            "level": level,
+            "title": title,
+            "message": message,
+        }
     return url, json.dumps(payload, ensure_ascii=False).encode("utf-8"), {"Content-Type": "application/json"}
 
 

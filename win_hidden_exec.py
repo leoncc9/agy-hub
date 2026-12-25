@@ -216,6 +216,73 @@ def _ensure_hidden_desktop() -> bool:
         return True
 
 
+def _safe_close_handle(handle: int) -> None:
+    if handle:
+        try:
+            _kernel32.CloseHandle(wt.HANDLE(handle))
+        except Exception:
+            pass
+
+
+def _read_pipe(handle: int, size: int) -> bytes:
+    if not handle:
+        return b""
+    buf = ctypes.create_string_buffer(max(1, size))
+    n = wt.DWORD(0)
+    ok = _kernel32.ReadFile(wt.HANDLE(handle), buf, len(buf), ctypes.byref(n), None)
+    if not ok or n.value == 0:
+        return b""
+    return buf.raw[: n.value]
+
+
+def _create_hidden_process(
+    cmd: list[str],
+    h_in: wt.HANDLE,
+    h_out: wt.HANDLE,
+    h_err: wt.HANDLE,
+) -> _PROCESS_INFORMATION | None:
+    """Create a suspended process attached to `WinSta0\\AgyHubSilent` with redirected stdio."""
+    si = _STARTUPINFOW()
+    si.cb = ctypes.sizeof(_STARTUPINFOW)
+    si.lpDesktop = HIDDEN_DESKTOP_QUALIFIED
+    si.dwFlags = _STARTF_USESHOWWINDOW | _STARTF_USESTDHANDLES
+    si.wShowWindow = _SW_HIDE
+    si.hStdInput = h_in
+    si.hStdOutput = h_out
+    si.hStdError = h_err
+    pi = _PROCESS_INFORMATION()
+    cmdline_buf = ctypes.create_unicode_buffer(subprocess.list2cmdline(cmd))
+    ok = _kernel32.CreateProcessW(
+        None,
+        cmdline_buf,
+        None,
+        None,
+        True,
+        _CREATE_NO_WINDOW | _CREATE_SUSPENDED,
+        None,
+        None,
+        ctypes.byref(si),
+        ctypes.byref(pi),
+    )
+    return pi if ok else None
+
+
+def _attach_kill_job(h_process: wt.HANDLE) -> int:
+    """Attach `h_process` to a per-invocation Job Object with KILL_ON_JOB_CLOSE."""
+    h_job = _kernel32.CreateJobObjectW(None, None)
+    if not h_job:
+        return 0
+    info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+    info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    _kernel32.SetInformationJobObject(
+        h_job, _JOB_OBJECT_EXTENDED_LIMIT_INFO, ctypes.byref(info), ctypes.sizeof(info)
+    )
+    if not _kernel32.AssignProcessToJobObject(h_job, h_process):
+        _kernel32.CloseHandle(h_job)
+        return 0
+    return int(h_job)
+
+
 def run_on_hidden_desktop(
     cmd: list[str],
     timeout: int = 60,
@@ -245,52 +312,18 @@ def run_on_hidden_desktop(
         "NUL", _GENERIC_READ, _FILE_SHARE_READ | _FILE_SHARE_WRITE, ctypes.byref(sa), _OPEN_EXISTING, 0, None
     )
 
-    si = _STARTUPINFOW()
-    si.cb = ctypes.sizeof(_STARTUPINFOW)
-    si.lpDesktop = HIDDEN_DESKTOP_QUALIFIED
-    si.dwFlags = _STARTF_USESHOWWINDOW | _STARTF_USESTDHANDLES
-    si.wShowWindow = _SW_HIDE
-    si.hStdInput = h_nul
-    si.hStdOutput = out_w
-    si.hStdError = err_w
-    pi = _PROCESS_INFORMATION()
-
-    cmdline_buf = ctypes.create_unicode_buffer(subprocess.list2cmdline(cmd))
-    ok = _kernel32.CreateProcessW(
-        None,
-        cmdline_buf,
-        None,
-        None,
-        True,
-        _CREATE_NO_WINDOW | _CREATE_SUSPENDED,
-        None,
-        None,
-        ctypes.byref(si),
-        ctypes.byref(pi),
-    )
-
+    pi = _create_hidden_process(cmd, h_nul, out_w, err_w)
     _kernel32.CloseHandle(out_w)
     _kernel32.CloseHandle(err_w)
     if h_nul:
         _kernel32.CloseHandle(h_nul)
 
-    if not ok:
+    if pi is None:
         _kernel32.CloseHandle(out_r)
         _kernel32.CloseHandle(err_r)
         return None
 
-    # Attach to a per-invocation Job Object so timeout kills the entire descendant tree cleanly
-    h_job = _kernel32.CreateJobObjectW(None, None)
-    if h_job:
-        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        _kernel32.SetInformationJobObject(
-            h_job, _JOB_OBJECT_EXTENDED_LIMIT_INFO, ctypes.byref(info), ctypes.sizeof(info)
-        )
-        if not _kernel32.AssignProcessToJobObject(h_job, pi.hProcess):
-            _kernel32.CloseHandle(h_job)
-            h_job = None
-
+    h_job = _attach_kill_job(pi.hProcess)
     _kernel32.ResumeThread(pi.hThread)
 
     out_chunks: list[bytes] = []
@@ -394,53 +427,22 @@ class HiddenProcess:
 
     def close_stdin(self) -> None:
         with self._in_lock:
-            hw = self._in_w
-            if hw:
-                self._in_w = 0
-                try:
-                    _kernel32.CloseHandle(wt.HANDLE(hw))
-                except Exception:
-                    pass
+            hw, self._in_w = self._in_w, 0
+        _safe_close_handle(hw)
 
     def read_stdout(self, size: int = 65536) -> bytes:
-        hr = self._out_r
-        if not hr:
-            return b""
-        buf = ctypes.create_string_buffer(max(1, size))
-        n = wt.DWORD(0)
-        ok = _kernel32.ReadFile(wt.HANDLE(hr), buf, len(buf), ctypes.byref(n), None)
-        if not ok or n.value == 0:
-            return b""
-        return buf.raw[: n.value]
+        return _read_pipe(self._out_r, size)
 
     def close_stdout(self) -> None:
-        hr = self._out_r
-        if hr:
-            self._out_r = 0
-            try:
-                _kernel32.CloseHandle(wt.HANDLE(hr))
-            except Exception:
-                pass
+        hr, self._out_r = self._out_r, 0
+        _safe_close_handle(hr)
 
     def read_stderr(self, size: int = 4096) -> bytes:
-        hr = self._err_r
-        if not hr:
-            return b""
-        buf = ctypes.create_string_buffer(max(1, size))
-        n = wt.DWORD(0)
-        ok = _kernel32.ReadFile(wt.HANDLE(hr), buf, len(buf), ctypes.byref(n), None)
-        if not ok or n.value == 0:
-            return b""
-        return buf.raw[: n.value]
+        return _read_pipe(self._err_r, size)
 
     def close_stderr(self) -> None:
-        hr = self._err_r
-        if hr:
-            self._err_r = 0
-            try:
-                _kernel32.CloseHandle(wt.HANDLE(hr))
-            except Exception:
-                pass
+        hr, self._err_r = self._err_r, 0
+        _safe_close_handle(hr)
 
     def terminate(self, grace_ms: int = 400) -> None:
         """Request graceful exit via stdin EOF, then force-terminate the Job tree."""
@@ -449,12 +451,8 @@ class HiddenProcess:
             if self._terminated:
                 return
             self._terminated = True
-            hp = self._h_process
-            ht = self._h_thread
-            hj = self._h_job
-            self._h_process = 0
-            self._h_thread = 0
-            self._h_job = 0
+            hp, ht, hj = self._h_process, self._h_thread, self._h_job
+            self._h_process = self._h_thread = self._h_job = 0
         if hp and grace_ms > 0:
             _kernel32.WaitForSingleObject(wt.HANDLE(hp), int(grace_ms))
         if hj:
@@ -462,25 +460,14 @@ class HiddenProcess:
                 _kernel32.TerminateJobObject(wt.HANDLE(hj), 0)
             except Exception:
                 pass
-            try:
-                _kernel32.CloseHandle(wt.HANDLE(hj))
-            except Exception:
-                pass
+            _safe_close_handle(hj)
         elif hp:
             try:
                 _kernel32.TerminateProcess(wt.HANDLE(hp), 0)
             except Exception:
                 pass
-        if ht:
-            try:
-                _kernel32.CloseHandle(wt.HANDLE(ht))
-            except Exception:
-                pass
-        if hp:
-            try:
-                _kernel32.CloseHandle(wt.HANDLE(hp))
-            except Exception:
-                pass
+        _safe_close_handle(ht)
+        _safe_close_handle(hp)
 
 
 def spawn_on_hidden_desktop(cmd: list[str]) -> HiddenProcess | None:
@@ -511,56 +498,23 @@ def spawn_on_hidden_desktop(cmd: list[str]) -> HiddenProcess | None:
     _kernel32.SetHandleInformation(out_r, _HANDLE_FLAG_INHERIT, 0)
     _kernel32.SetHandleInformation(err_r, _HANDLE_FLAG_INHERIT, 0)
 
-    si = _STARTUPINFOW()
-    si.cb = ctypes.sizeof(_STARTUPINFOW)
-    si.lpDesktop = HIDDEN_DESKTOP_QUALIFIED
-    si.dwFlags = _STARTF_USESHOWWINDOW | _STARTF_USESTDHANDLES
-    si.wShowWindow = _SW_HIDE
-    si.hStdInput = in_r
-    si.hStdOutput = out_w
-    si.hStdError = err_w
-    pi = _PROCESS_INFORMATION()
-
-    cmdline_buf = ctypes.create_unicode_buffer(subprocess.list2cmdline(cmd))
-    ok = _kernel32.CreateProcessW(
-        None,
-        cmdline_buf,
-        None,
-        None,
-        True,
-        _CREATE_NO_WINDOW | _CREATE_SUSPENDED,
-        None,
-        None,
-        ctypes.byref(si),
-        ctypes.byref(pi),
-    )
-
+    pi = _create_hidden_process(cmd, in_r, out_w, err_w)
     _kernel32.CloseHandle(in_r)
     _kernel32.CloseHandle(out_w)
     _kernel32.CloseHandle(err_w)
 
-    if not ok:
+    if pi is None:
         _kernel32.CloseHandle(in_w)
         _kernel32.CloseHandle(out_r)
         _kernel32.CloseHandle(err_r)
         return None
 
-    h_job = _kernel32.CreateJobObjectW(None, None)
-    if h_job:
-        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        _kernel32.SetInformationJobObject(
-            h_job, _JOB_OBJECT_EXTENDED_LIMIT_INFO, ctypes.byref(info), ctypes.sizeof(info)
-        )
-        if not _kernel32.AssignProcessToJobObject(h_job, pi.hProcess):
-            _kernel32.CloseHandle(h_job)
-            h_job = 0
-
+    h_job = _attach_kill_job(pi.hProcess)
     _kernel32.ResumeThread(pi.hThread)
     return HiddenProcess(
         h_process=int(pi.hProcess or 0),
         h_thread=int(pi.hThread or 0),
-        h_job=int(h_job or 0),
+        h_job=h_job,
         in_w=int(in_w.value or 0),
         out_r=int(out_r.value or 0),
         err_r=int(err_r.value or 0),

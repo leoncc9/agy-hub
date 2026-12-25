@@ -44,7 +44,7 @@ DEFAULT_IDLE_TIMEOUT_SEC = 180.0
 # Runs inside Linux WSL2 via `python3 -u -c <_WSL_MUX_SCRIPT>`.
 # Listens on loopback 127.0.0.1:0 inside WSL and multiplexes TCP streams over binary stdin/stdout.
 _WSL_MUX_SCRIPT = r"""
-import errno, os, select, selectors, socket, struct, sys
+import os, select, selectors, socket, struct, sys
 
 in_fd = sys.stdin.buffer.fileno()
 out_fd = sys.stdout.buffer.fileno()
@@ -344,15 +344,20 @@ def detect_windows_system_proxy(check_reachable: bool = True) -> tuple[str, str,
     return None
 
 
-def _resolve_wsl_exe() -> str:
-    if sys.platform == "win32":
+def _resolve_wsl_exe(exe: str = "wsl.exe") -> str:
+    """Prefer modern Store/MSI WSL binary directly over the System32 forwarding stub.
+
+    Invoking C:\\Windows\\System32\\wsl.exe spawns a child C:\\Program Files\\WSL\\wsl.exe,
+    which can briefly flash a console window on WSL VM cold-start from GUI apps.
+    """
+    if sys.platform == "win32" and exe.lower() in ("wsl", "wsl.exe"):
         for base in (os.environ.get("ProgramFiles"), r"C:\Program Files"):
             if not base:
                 continue
             cand = Path(base) / "WSL" / "wsl.exe"
             if cand.is_file():
                 return str(cand)
-    return "wsl.exe"
+    return exe
 
 
 class _PopenStreamAdapter:
@@ -581,6 +586,21 @@ class _WslDistroBridge:
         finally:
             self._close_upstream(cid, notify_wsl=True)
 
+    def _close_all_conns(self, shutdown: bool = False) -> None:
+        with self._conns_lock:
+            socks = list(self._conns.values())
+            self._conns.clear()
+        for s in socks:
+            if shutdown:
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            try:
+                s.close()
+            except OSError:
+                pass
+
     def _dispatch_loop(self) -> None:
         try:
             while not self._closed:
@@ -620,30 +640,12 @@ class _WslDistroBridge:
                     self._close_upstream(cid, notify_wsl=False)
         finally:
             self._closed = True
-            with self._conns_lock:
-                socks = list(self._conns.values())
-                self._conns.clear()
-            for s in socks:
-                try:
-                    s.close()
-                except OSError:
-                    pass
+            self._close_all_conns(shutdown=False)
             self._proc.close_stdout()
 
     def close(self) -> None:
         self._closed = True
-        with self._conns_lock:
-            socks = list(self._conns.values())
-            self._conns.clear()
-        for s in socks:
-            try:
-                s.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                s.close()
-            except OSError:
-                pass
+        self._close_all_conns(shutdown=True)
         self._proc.terminate(grace_ms=400)
         if self._t_dispatch is None:
             self._proc.close_stdout()

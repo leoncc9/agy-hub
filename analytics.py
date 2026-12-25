@@ -980,31 +980,77 @@ def compute_dashboard_analytics(
         "ranked": scored_candidates,
     }
 
-    # ---- 9. Stagger Spacing Health Check (mod 5h circular gap) ----
-    active_5h_times: list[tuple[str, datetime]] = []
+    # ---- 9. Stagger Spacing Health Check & 5h Visual Timeline (mod 5h circular gap) ----
+    stagger_enabled = bool(settings.get("stagger_enabled", True))
+    target_gap_min = max(10, min(120, int(settings.get("stagger_min_gap_min", 60))))
+
+    # Only accounts with auto check-in enabled participate in stagger spacing / cluster alerts,
+    # while ALL active 5h accounts appear on `timeline_slots` for visual clarity.
+    stagger_active_times: list[tuple[str, str, datetime]] = []
+    timeline_slots: list[dict[str, Any]] = []
     for acc in enriched_accounts:
         s = acc.get("snapshot")
-        if acc["enabled"] and s and is_cycle_active(s.get("gemini_5h_rem"), s.get("gemini_5h_reset"), now):
-            dt = parse_iso(s.get("gemini_5h_reset"))
-            if dt:
-                active_5h_times.append((acc["name"], dt))
+        if not (acc["enabled"] and s and is_cycle_active(s.get("gemini_5h_rem"), s.get("gemini_5h_reset"), now)):
+            continue
+        dt = parse_iso(s.get("gemini_5h_reset"))
+        if not dt:
+            continue
+        rem_min = max(0.0, min(300.0, (dt - now).total_seconds() / 60.0))
+        h5_rem_val = s.get("gemini_5h_rem_effective")
+        if h5_rem_val is None:
+            h5_rem_val = s.get("gemini_5h_rem")
+        timeline_slots.append(
+            {
+                "account_id": acc["id"],
+                "account_name": acc["name"],
+                "reset_at": dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "remaining_min": round(rem_min, 1),
+                "position_pct": round((rem_min / 300.0) * 100.0, 2),
+                "h5_rem_pct": round(float(h5_rem_val or 0.0) * 100.0, 1),
+                "is_local_active": bool(acc["is_local_active"]),
+                "checkin_enabled": bool(acc["checkin_enabled"]),
+            }
+        )
+        if acc["checkin_enabled"]:
+            stagger_active_times.append((acc["id"], acc["name"], dt))
+
+    timeline_slots.sort(key=lambda x: x["remaining_min"])
+
     min_pair_gap_min: float | None = None
     clustered_pair: list[str] = []
-    for i in range(len(active_5h_times)):
-        for j in range(i + 1, len(active_5h_times)):
-            g = circular_5h_distance_min(active_5h_times[i][1], active_5h_times[j][1])
+    for i in range(len(stagger_active_times)):
+        for j in range(i + 1, len(stagger_active_times)):
+            g = circular_5h_distance_min(stagger_active_times[i][2], stagger_active_times[j][2])
             if min_pair_gap_min is None or g < min_pair_gap_min:
                 min_pair_gap_min = round(g, 1)
-                clustered_pair = [active_5h_times[i][0], active_5h_times[j][0]]
+                clustered_pair = [stagger_active_times[i][1], stagger_active_times[j][1]]
+
+    # Compute `stagger_wait_until` for dormant accounts whose auto check-in is currently deferred by stagger
+    for acc in enriched_accounts:
+        acc["stagger_wait_until"] = ""
+        if not (stagger_enabled and acc["enabled"] and acc["checkin_enabled"] and not acc["gemini_5h_active"]):
+            continue
+        other_dts = [dt for oid, _, dt in stagger_active_times if oid != acc["id"]]
+        if not other_dts:
+            continue
+        if all(circular_5h_distance_min(now + timedelta(hours=5), odt) >= target_gap_min for odt in other_dts):
+            continue
+        # Search forward in 1-minute increments across the 5h clock for the earliest valid stagger slot
+        for offset_min in range(1, 301):
+            cand_reset = now + timedelta(hours=5, minutes=offset_min)
+            if all(circular_5h_distance_min(cand_reset, odt) >= target_gap_min for odt in other_dts):
+                acc["stagger_wait_until"] = (now + timedelta(minutes=offset_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                break
 
     stagger_status = {
-        "enabled": bool(settings.get("stagger_enabled", True)),
-        "target_gap_min": int(settings.get("stagger_min_gap_min", 60)),
-        "active_5h_count": len(active_5h_times),
+        "enabled": stagger_enabled,
+        "target_gap_min": target_gap_min,
+        "active_5h_count": len(stagger_active_times),
         "min_gap_min": min_pair_gap_min,
         "clustered": bool(min_pair_gap_min is not None and min_pair_gap_min < 30.0),
         "clustered_pair": clustered_pair,
         "quiet_hours_active": is_in_quiet_hours(settings),
+        "timeline_slots": timeline_slots,
     }
 
     return {
