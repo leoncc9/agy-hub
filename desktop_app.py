@@ -36,7 +36,7 @@ from wsl_proxy_bridge import close_all_wsl_proxy_bridges
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
-WINDOW_TITLE = "Antigravity Pro Hub"
+WINDOW_TITLE = "AGY Hub"
 
 
 def _load_app_icon_image() -> Image.Image:
@@ -254,12 +254,12 @@ class DesktopHubApp:
         name = payload.get("account_name") or payload.get("account_id") or "Pro"
         if payload.get("ok"):
             self._notify(
-                "Antigravity 5h 自动签到完成",
+                "AGY Hub · 5h 自动签到完成",
                 f"{name} 已激活新一轮 5h 重置周期（耗时 {payload.get('duration_sec', 0):.1f}s）",
             )
         else:
             self._notify(
-                "Antigravity 自动签到异常",
+                "AGY Hub · 自动签到异常",
                 f"{name}: {str(payload.get('error') or '未知错误')[:120]}",
             )
 

@@ -272,27 +272,27 @@ def compute_dashboard_analytics(
             structure_source = "preset"
             structure_tokens = 0
 
-    # Stable 3-day local coding baseline mix (excludes remote bot/non-coding nodes from polluting local hit rate,
+    # Stable 30-day local coding baseline mix (excludes remote bot/non-coding nodes from polluting local hit rate,
     # while ALL enabled accounts still contribute their full remaining quota to scope_weekly_rem_sum/scope_h5_rem_sum).
-    recent_3d = (now - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    recent_30d = (now - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
     if scoped_is_excluded_bot:
-        b_in, b_ca, b_out, b_tot = _query_mix(scoped_ids, recent_3d)
-        b_source = "self_3d"
+        b_in, b_ca, b_out, b_tot = _query_mix(scoped_ids, recent_30d)
+        b_source = "self_30d"
         if b_tot < 500_000:
-            b_in, b_ca, b_out, b_tot = _query_mix(scoped_ids, recent_14d)
-            b_source = "self_14d"
+            b_in, b_ca, b_out, b_tot = _query_mix(scoped_ids, "")
+            b_source = "self_all"
     elif coding_ids:
-        b_in, b_ca, b_out, b_tot = _query_mix(coding_ids, recent_3d)
-        b_source = "local_3d"
+        b_in, b_ca, b_out, b_tot = _query_mix(coding_ids, recent_30d)
+        b_source = "local_30d"
         if b_tot < 500_000:
-            b_in, b_ca, b_out, b_tot = _query_mix(coding_ids, recent_14d)
-            b_source = "local_14d"
+            b_in, b_ca, b_out, b_tot = _query_mix(coding_ids, "")
+            b_source = "local_all"
     else:
         b_in, b_ca, b_out, b_tot = 0, 0, 0, 0
-        b_source = "pool_14d"
+        b_source = "pool_30d"
     if b_tot < 500_000:
-        b_in, b_ca, b_out, b_tot = _query_mix(None, recent_14d)
-        b_source = "pool_14d"
+        b_in, b_ca, b_out, b_tot = _query_mix(None, recent_30d)
+        b_source = "pool_30d"
     if b_tot < 500_000:
         b_in, b_ca, b_out, b_tot = _query_mix(None, "")
         b_source = "pool_all"

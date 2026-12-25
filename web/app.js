@@ -333,9 +333,9 @@
       ? Number(k.baseline_mix?.cache_hit_rate_pct ?? k.cache_hit_rate_pct ?? 0).toFixed(1)
       : Number(k.cache_hit_rate_pct ?? 0).toFixed(1);
     const bLabelMap = {
-      local_3d: `本机3天均线 ${mixPct}%`, local_14d: `本机14天均线 ${mixPct}%`,
-      self_3d: `本号3天均线 ${mixPct}%`, self_14d: `本号14天均线 ${mixPct}%`,
-      pool_14d: `全池14天均线 ${mixPct}%`, pool_all: `全池历史均线 ${mixPct}%`, preset: `预设均线 ${mixPct}%`,
+      local_30d: `本机30天均线 ${mixPct}%`, local_all: `本机历史均线 ${mixPct}%`,
+      self_30d: `本号30天均线 ${mixPct}%`, self_all: `本号历史均线 ${mixPct}%`,
+      pool_30d: `全池30天均线 ${mixPct}%`, pool_all: `全池历史均线 ${mixPct}%`, preset: `预设均线 ${mixPct}%`,
     };
     $("capacityMixNote").textContent = useBaselineMix
       ? `${scopeLabel} · 折算按${bLabelMap[k.baseline_mix?.source] || `均线 ${mixPct}%`}`

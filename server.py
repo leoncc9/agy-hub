@@ -176,6 +176,17 @@ def make_handler(ctx: HubContext):
 
         def _serve_static(self, rel_path: str) -> None:
             clean = rel_path.lstrip("/") or "index.html"
+            if clean == "app-icon.png":
+                icon_file = BASE_DIR / "assets" / "app_icon.png"
+                if icon_file.is_file():
+                    data = icon_file.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
             target = (WEB_DIR / clean).resolve()
             if not str(target).startswith(str(WEB_DIR.resolve())) or not target.is_file():
                 target = WEB_DIR / "index.html"
@@ -370,7 +381,7 @@ def make_handler(ctx: HubContext):
 
                 if path == "/api/alerts/test":
                     merged = {**ctx.db.get_all_settings(), **body}
-                    title = "Antigravity Pro Hub 告警通道测试"
+                    title = "AGY Hub 告警通道测试"
                     msg = f"测试推送成功（时间 {utc_now_iso()}）。当节点连续失败达到阈值时，你将收到类似通知。"
                     res = send_webhook_alert(merged, title, msg, level="info")
                     if ctx.on_alert_event:
@@ -529,7 +540,7 @@ def run_server(host: str = "127.0.0.1", port: int = 8787, db_path: Path = DEFAUL
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _shutdown)
 
-    print(f"Antigravity Pro Hub running at http://{host}:{port}  (DB: {db_path})", flush=True)
+    print(f"AGY Hub running at http://{host}:{port}  (DB: {db_path})", flush=True)
     try:
         server.serve_forever()
     finally:

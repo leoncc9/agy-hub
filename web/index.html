@@ -3,7 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Antigravity Pro Hub · 智能额度与签到看板</title>
+  <title>AGY Hub · 智能额度与签到看板</title>
+  <link rel="icon" type="image/png" href="/app-icon.png" />
   <style>
     html,body{margin:0;background:#000000;color:#F5F5F7;color-scheme:dark;}
     html[data-theme="light"],html[data-theme="light"] body{background:#F2F2F7;color:#1D1D1F;color-scheme:light;}
@@ -19,12 +20,10 @@
     <div class="navbar-inner">
       <div class="brand-area">
         <div class="brand-squircle" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 2.5L2.5 7.5 12 12.5 21.5 7.5 12 2.5z"/><path d="M2.5 12.5L12 17.5 21.5 12.5"/><path d="M2.5 17.5L12 22.5 21.5 17.5"/>
-          </svg>
+          <img src="/app-icon.png" alt="" width="38" height="38" />
         </div>
         <div class="brand-copy">
-          <div class="brand-title">Antigravity Pro Hub</div>
+          <div class="brand-title">AGY Hub</div>
           <div class="brand-sub">
             <span class="live-dot" id="daemonLiveDot" aria-hidden="true"></span>
             <span id="daemonStatusText">正在连接后台守护...</span>
@@ -143,11 +142,11 @@
       <div class="capacity-header">
         <div class="capacity-title-wrap">
           <h2 class="card-subtitle">等效模型 Token 容量估算</h2>
-          <span class="capacity-note" id="capacityMixNote">按时序官网定价与本机 3 天均线缓存折算</span>
+          <span class="capacity-note" id="capacityMixNote">按时序官网定价与本机 30 天均线缓存折算</span>
         </div>
         <div class="capacity-controls">
           <div class="seg-control seg-sm" id="mixBasisToggle">
-            <button class="seg-btn active" data-mix="baseline" title="额度汇总包含全部选中号；Token 折算按本机/WSL 开发号近 3 天均线（排除远程机器人节点，不拉低本机命中率）">本机3天均线</button>
+            <button class="seg-btn active" data-mix="baseline" title="额度汇总包含全部选中号；Token 折算按本机/WSL 开发号近 30 天均线（排除远程机器人节点，不拉低本机命中率）">本机30天均线</button>
             <button class="seg-btn" data-mix="window" title="按当前选中窗口的瞬时缓存命中率折算">当前窗口</button>
           </div>
           <div class="seg-control seg-sm" id="remainingBasisToggle">
@@ -303,8 +302,8 @@
             <span class="switch-row-copy"><span class="switch-row-title">同时补签 3P 池 (Claude / GPT)</span><span class="switch-row-sub">同步激活第三方模型的 5h 周期</span></span>
             <span class="ios-switch"><input type="checkbox" id="accCheckin3pEnabled" /><span class="ios-switch-track"></span></span>
           </label>
-          <label class="switch-row" title="开启后此节点仍计入全池总剩余额度，但对话日志不参与「本机3天均线」缓存命中率折算（适合机器人或独立脚本节点）">
-            <span class="switch-row-copy"><span class="switch-row-title">排除出本机3天均线（机器人 / 非开发节点）</span><span class="switch-row-sub">仍计入全池总剩余，但不稀释本机开发缓存命中率</span></span>
+          <label class="switch-row" title="开启后此节点仍计入全池总剩余额度，但对话日志不参与「本机30天均线」缓存命中率折算（适合机器人或独立脚本节点）">
+            <span class="switch-row-copy"><span class="switch-row-title">排除出本机30天均线（机器人 / 非开发节点）</span><span class="switch-row-sub">仍计入全池总剩余，但不稀释本机开发缓存命中率</span></span>
             <span class="ios-switch"><input type="checkbox" id="accExcludeBaseline" /><span class="ios-switch-track"></span></span>
           </label>
         </div>

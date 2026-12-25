@@ -47,22 +47,26 @@ if (-not (Test-Path $ExePath)) {
 
 Write-Host "[4/4] Creating project root shortcut..." -ForegroundColor Cyan
 $WshShell = New-Object -ComObject WScript.Shell
-$LocalShortcut = Join-Path $ProjectDir "Antigravity Pro Hub.lnk"
+$OldLocalShortcut = Join-Path $ProjectDir "Antigravity Pro Hub.lnk"
+if (Test-Path $OldLocalShortcut) { Remove-Item $OldLocalShortcut -Force -ErrorAction SilentlyContinue }
+$LocalShortcut = Join-Path $ProjectDir "AGY Hub.lnk"
 $Sc = $WshShell.CreateShortcut($LocalShortcut)
 $Sc.TargetPath = $ExePath
 $Sc.WorkingDirectory = Split-Path $ExePath
 $Sc.IconLocation = Join-Path $ProjectDir "assets\app_icon.ico"
-$Sc.Description = "Antigravity Pro Hub - 4-Account Quota & Smart 5h Check-in"
+$Sc.Description = "AGY Hub - Quota Analytics & Smart 5h Check-in"
 $Sc.Save()
 
 if ($CreateDesktopShortcut) {
     $DesktopDir = [Environment]::GetFolderPath("Desktop")
-    $DeskShortcut = Join-Path $DesktopDir "Antigravity Pro Hub.lnk"
+    $OldDeskShortcut = Join-Path $DesktopDir "Antigravity Pro Hub.lnk"
+    if (Test-Path $OldDeskShortcut) { Remove-Item $OldDeskShortcut -Force -ErrorAction SilentlyContinue }
+    $DeskShortcut = Join-Path $DesktopDir "AGY Hub.lnk"
     $DSc = $WshShell.CreateShortcut($DeskShortcut)
     $DSc.TargetPath = $ExePath
     $DSc.WorkingDirectory = Split-Path $ExePath
     $DSc.IconLocation = Join-Path $ProjectDir "assets\app_icon.ico"
-    $DSc.Description = "Antigravity Pro Hub - 4-Account Quota & Smart 5h Check-in"
+    $DSc.Description = "AGY Hub - Quota Analytics & Smart 5h Check-in"
     $DSc.Save()
     Write-Host "[OK] Desktop shortcut created: $DeskShortcut" -ForegroundColor Green
 }

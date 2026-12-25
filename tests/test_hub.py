@@ -1098,18 +1098,18 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
         self.assertAlmostEqual(d_all["kpis"]["scope_weekly_rem_sum"], 2.30, places=4)
         self.assertAlmostEqual(d_all["kpis"]["scope_h5_rem_sum"], 2.50, places=4)
         bm_all = d_all["kpis"]["baseline_mix"]
-        self.assertEqual(bm_all["source"], "local_3d")
+        self.assertEqual(bm_all["source"], "local_30d")
         self.assertEqual(bm_all["tokens"], 1_000_000)
         self.assertAlmostEqual(bm_all["cache_hit_rate_pct"], 96.0, places=1)
 
-        # 2. Dormant dev account pro-3 also uses pure local 3d baseline (96.0%, not dragged down by instabox)
+        # 2. Dormant dev account pro-3 also uses pure local 30d baseline (96.0%, not dragged down by instabox)
         d_p3 = compute_dashboard_analytics(self.db, account_ids=["pro-3"], time_range="7d")
-        self.assertEqual(d_p3["kpis"]["baseline_mix"]["source"], "local_3d")
+        self.assertEqual(d_p3["kpis"]["baseline_mix"]["source"], "local_30d")
         self.assertAlmostEqual(d_p3["kpis"]["baseline_mix"]["cache_hit_rate_pct"], 96.0, places=1)
 
-        # 3. Single instabox account pro-2 uses its own self_3d baseline (80.0%)
+        # 3. Single instabox account pro-2 uses its own self_30d baseline (80.0%)
         d_p2 = compute_dashboard_analytics(self.db, account_ids=["pro-2"], time_range="7d")
-        self.assertEqual(d_p2["kpis"]["baseline_mix"]["source"], "self_3d")
+        self.assertEqual(d_p2["kpis"]["baseline_mix"]["source"], "self_30d")
         self.assertAlmostEqual(d_p2["kpis"]["baseline_mix"]["cache_hit_rate_pct"], 80.0, places=1)
 
     def test_low_burn_calibration_guard_and_switch_grace_attribution(self) -> None:
@@ -1432,16 +1432,16 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
             ],
         )
 
-        # ALL pool: quota sum = 0.60 + 0.90 = 1.50, while baseline_mix stays strictly local_3d = 95.0%
+        # ALL pool: quota sum = 0.60 + 0.90 = 1.50, while baseline_mix stays strictly local_30d = 95.0%
         d_all = compute_dashboard_analytics(self.db, account_ids=None, time_range="7d")
-        self.assertEqual(d_all["kpis"]["baseline_mix"]["source"], "local_3d")
+        self.assertEqual(d_all["kpis"]["baseline_mix"]["source"], "local_30d")
         self.assertAlmostEqual(d_all["kpis"]["baseline_mix"]["cache_hit_rate_pct"], 95.0, places=1)
         self.assertAlmostEqual(d_all["kpis"]["scope_weekly_rem_sum"], 1.50, places=2)
         self.assertAlmostEqual(d_all["kpis"]["scope_h5_rem_sum"], 1.80, places=2)
 
-        # Single view on pro-2 (SSH bot): baseline_mix uses its own self_3d = 60.0%
+        # Single view on pro-2 (SSH bot): baseline_mix uses its own self_30d = 60.0%
         d_bot = compute_dashboard_analytics(self.db, account_ids=["pro-2"], time_range="7d")
-        self.assertEqual(d_bot["kpis"]["baseline_mix"]["source"], "self_3d")
+        self.assertEqual(d_bot["kpis"]["baseline_mix"]["source"], "self_30d")
         self.assertAlmostEqual(d_bot["kpis"]["baseline_mix"]["cache_hit_rate_pct"], 60.0, places=1)
 
     def test_mid_cycle_bonus_reset_preserves_calibration(self) -> None:
