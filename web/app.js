@@ -26,15 +26,174 @@
     calOpen: false,
     calYear: new Date().getFullYear(),
     calMonth: new Date().getMonth(),
+    activeMenuSelectId: "",
     settingsTab: "schedule",
     expandedLogs: new Set(),
     dashboard: null,
     editingAccountId: null,
+    kpiTexts: {},
+    chartSig: "",
+    localCardMode: "",
   };
 
+  // ---- Motion Primitives SlidingNumber (Odometer Slot Digits) ----
+  const _DIGITS_HTML = "0123456789".split("").map((d) => `<span class="sn-digit">${d}</span>`).join("");
+
+  function renderSlidingText(elId, formattedStr) {
+    const el = $(elId);
+    if (!el) return;
+    const text = String(formattedStr ?? "--");
+    const prev = state.kpiTexts[elId];
+    if (prev === text && el.querySelector(".sn-wrap")) return;
+    state.kpiTexts[elId] = text;
+
+    if (!/\d/.test(text)) {
+      el.textContent = text;
+      return;
+    }
+
+    const pattern = text.replace(/\d/g, "#");
+    const existingWrap = el.querySelector(":scope > .sn-wrap");
+    const existingPattern = existingWrap?.dataset.pattern || "";
+    const chars = Array.from(text);
+
+    if (existingWrap && existingPattern === pattern) {
+      const tracks = existingWrap.querySelectorAll(".sn-track");
+      let di = 0;
+      chars.forEach((ch) => {
+        if (ch >= "0" && ch <= "9") {
+          const tr = tracks[di++];
+          if (tr) {
+            tr.classList.remove("no-anim");
+            tr.style.transform = `translate3d(0, -${Number(ch) * 1.12}em, 0)`;
+          }
+        }
+      });
+      return;
+    }
+
+    const animateFromZero = prev !== undefined;
+    const wrap = document.createElement("span");
+    wrap.className = "sn-wrap";
+    wrap.dataset.pattern = pattern;
+    wrap.setAttribute("aria-label", text);
+
+    const tracksToRoll = [];
+    chars.forEach((ch) => {
+      if (ch >= "0" && ch <= "9") {
+        const col = document.createElement("span");
+        col.className = "sn-col";
+        col.setAttribute("aria-hidden", "true");
+        const track = document.createElement("span");
+        track.className = "sn-track no-anim";
+        track.innerHTML = _DIGITS_HTML;
+        const target = Number(ch);
+        const startDigit = animateFromZero ? ((target + 7) % 10) : target;
+        track.style.transform = `translate3d(0, -${startDigit * 1.12}em, 0)`;
+        col.appendChild(track);
+        wrap.appendChild(col);
+        if (animateFromZero) tracksToRoll.push({ track, target });
+      } else {
+        const sp = document.createElement("span");
+        sp.className = "sn-static";
+        sp.setAttribute("aria-hidden", "true");
+        sp.textContent = ch;
+        wrap.appendChild(sp);
+      }
+    });
+
+    el.innerHTML = "";
+    el.appendChild(wrap);
+    if (tracksToRoll.length) {
+      void wrap.offsetWidth;
+      requestAnimationFrame(() => {
+        tracksToRoll.forEach(({ track, target }) => {
+          track.classList.remove("no-anim");
+          track.style.transform = `translate3d(0, -${target * 1.12}em, 0)`;
+        });
+      });
+    }
+  }
+
+  function animateKpi(elId, targetVal, fmtFn) {
+    if (targetVal === null || targetVal === undefined || Number.isNaN(Number(targetVal))) {
+      renderSlidingText(elId, "--");
+      return;
+    }
+    renderSlidingText(elId, fmtFn(Number(targetVal)));
+  }
+
+  // ---- Aceternity UI Pointer-Tracking Spotlight Aura (Single rAF-Throttled Listener) ----
+  let _spotCard = null;
+  let _spotX = 0;
+  let _spotY = 0;
+  let _spotRaf = 0;
+  document.addEventListener("pointermove", (e) => {
+    const card = e.target.closest?.(".card, .account-card");
+    if (!card) return;
+    _spotCard = card;
+    _spotX = e.clientX;
+    _spotY = e.clientY;
+    if (!_spotRaf) {
+      _spotRaf = requestAnimationFrame(() => {
+        _spotRaf = 0;
+        if (!_spotCard) return;
+        const r = _spotCard.getBoundingClientRect();
+        _spotCard.style.setProperty("--mx", `${(_spotX - r.left).toFixed(1)}px`);
+        _spotCard.style.setProperty("--my", `${(_spotY - r.top).toFixed(1)}px`);
+      });
+    }
+  }, { passive: true });
+
+  function triggerIconMorph(svgEl) {
+    if (!svgEl) return;
+    svgEl.classList.remove("icon-morph");
+    void svgEl.getBoundingClientRect();
+    svgEl.classList.add("icon-morph");
+  }
+
+  function syncSegThumb(ctrlOrId, animate = true) {
+    const ctrl = typeof ctrlOrId === "string" ? $(ctrlOrId) : ctrlOrId;
+    if (!ctrl) return;
+    let thumb = ctrl.querySelector(":scope > .seg-thumb");
+    if (!thumb) {
+      thumb = document.createElement("span");
+      thumb.className = "seg-thumb no-anim";
+      thumb.setAttribute("aria-hidden", "true");
+      ctrl.prepend(thumb);
+    }
+    const active = ctrl.querySelector(":scope > .seg-btn.active");
+    if (!active || active.offsetWidth === 0) return;
+    const firstReady = !thumb.classList.contains("is-ready");
+    if (!animate || firstReady) thumb.classList.add("no-anim");
+    else thumb.classList.remove("no-anim");
+    thumb.style.width = `${active.offsetWidth}px`;
+    thumb.style.transform = `translate3d(${active.offsetLeft}px, 0, 0)`;
+    ctrl.classList.add("has-thumb");
+    if (firstReady) {
+      void thumb.offsetWidth;
+      thumb.classList.add("is-ready");
+      thumb.classList.remove("no-anim");
+    } else if (!animate) {
+      void thumb.offsetWidth;
+      thumb.classList.remove("no-anim");
+    }
+  }
+
+  function syncAllSegThumbs(animate = false) {
+    document.querySelectorAll(".seg-control").forEach((c) => syncSegThumb(c, animate));
+  }
+
+  let _themeSwitchTimer = 0;
+
   // ---- Theme Engine (iOS True Dark / Light + Windows DWM Sync) ----
-  function applyTheme(theme, persist = true) {
+  function applyTheme(theme, persist = true, animate = false) {
     const next = theme === "light" ? "light" : "dark";
+    if (animate) {
+      document.documentElement.classList.add("is-theme-switching");
+      clearTimeout(_themeSwitchTimer);
+      _themeSwitchTimer = setTimeout(() => document.documentElement.classList.remove("is-theme-switching"), 320);
+    }
     state.theme = next;
     document.documentElement.dataset.theme = next;
     if (persist) {
@@ -50,6 +209,7 @@
       icon.innerHTML = next === "dark"
         ? '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>'
         : '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
+      if (animate) triggerIconMorph(icon);
     }
     fetch("/api/window/theme", {
       method: "POST",
@@ -80,7 +240,7 @@
     return raw.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, (m) => maskEmail(m));
   }
 
-  function syncMaskEmailUI() {
+  function syncMaskEmailUI(animate = false) {
     const btn = $("maskEmailBtn");
     if (!btn) return;
     const on = Boolean(state.maskEmails);
@@ -92,6 +252,7 @@
       icon.innerHTML = on
         ? '<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/>'
         : '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>';
+      if (animate) triggerIconMorph(icon);
     }
   }
 
@@ -179,10 +340,15 @@
     loadDashboard();
   }
 
-  function renderCalendarPopover() {
+  function renderCalendarPopover(slideDir = "") {
     const grid = $("calDaysGrid");
     const titleEl = $("calMonthTitle");
     if (!grid || !titleEl) return;
+    if (slideDir) {
+      grid.classList.remove("slide-next", "slide-prev");
+      void grid.offsetWidth;
+      grid.classList.add(slideDir === "next" ? "slide-next" : "slide-prev");
+    }
     const year = state.calYear;
     const month = state.calMonth;
     titleEl.textContent = `${year}年 ${month + 1}月`;
@@ -237,7 +403,158 @@
     grid.innerHTML = cells.join("");
   }
 
+  // ---- Unified Apple HIG Frosted-Glass Dropdown Menu Portal ----
+  const IOS_SELECT_MAP = {
+    scopeSelect: { btnId: "scopeSelectBtn", valId: "scopeSelectVal", align: "left" },
+    localBindSelect: { btnId: "localBindSelectBtn", valId: "localBindSelectVal", align: "right" },
+    accTransport: { btnId: "accTransportBtn", valId: "accTransportVal", align: "left", matchWidth: true },
+    accCheckinModel: { btnId: "accCheckinModelBtn", valId: "accCheckinModelVal", align: "left", matchWidth: true },
+    setWebhookType: { btnId: "setWebhookTypeBtn", valId: "setWebhookTypeVal", align: "left", matchWidth: true },
+  };
+
+  function syncIosSelect(selectId) {
+    const cfg = IOS_SELECT_MAP[selectId];
+    const sel = $(selectId);
+    if (!cfg || !sel) return;
+    const opt = sel.options[sel.selectedIndex] || sel.options[0];
+    const valEl = $(cfg.valId);
+    if (valEl) valEl.textContent = opt ? (opt.dataset.display || opt.textContent) : "--";
+    if (selectId === "scopeSelect") {
+      $(cfg.btnId)?.classList.toggle("is-filtered", Boolean(sel.value && sel.value !== "ALL"));
+    }
+  }
+
+  function closeIosMenu() {
+    const portal = $("iosMenuPortal");
+    if (portal) {
+      portal.classList.remove("is-open");
+      portal.setAttribute("aria-hidden", "true");
+    }
+    if (state.activeMenuSelectId) {
+      const cfg = IOS_SELECT_MAP[state.activeMenuSelectId];
+      const btn = cfg ? $(cfg.btnId) : null;
+      if (btn) {
+        btn.classList.remove("is-open");
+        btn.setAttribute("aria-expanded", "false");
+      }
+      state.activeMenuSelectId = "";
+    }
+  }
+
+  function openIosMenu(selectId) {
+    const cfg = IOS_SELECT_MAP[selectId];
+    const sel = $(selectId);
+    const btn = cfg ? $(cfg.btnId) : null;
+    const portal = $("iosMenuPortal");
+    if (!cfg || !sel || !btn || !portal) return;
+
+    if (state.activeMenuSelectId === selectId) {
+      closeIosMenu();
+      return;
+    }
+    closeCalendarPopover();
+    closeIosMenu();
+
+    const checkSvg = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+    const htmlParts = [];
+    Array.from(sel.options).forEach((opt) => {
+      const isSel = opt.value === sel.value;
+      const dot = opt.dataset.dot || "";
+      const sub = opt.dataset.sub || "";
+      htmlParts.push(`
+        <button type="button" class="ios-menu-item ${isSel ? "is-selected" : ""}" role="option" aria-selected="${isSel ? "true" : "false"}" data-value="${escapeHtml(opt.value)}">
+          <span class="ios-menu-item-main">
+            ${dot ? `<span class="ios-menu-dot is-${escapeHtml(dot)}"></span>` : ""}
+            <span class="ios-menu-text">${escapeHtml(opt.textContent)}</span>
+          </span>
+          ${sub ? `<span class="ios-menu-sub">${escapeHtml(sub)}</span>` : ""}
+          ${isSel ? `<span class="ios-menu-check" aria-hidden="true">${checkSvg}</span>` : ""}
+        </button>
+      `);
+      if (opt.dataset.dividerAfter === "1") {
+        htmlParts.push('<div class="ios-menu-sep" role="separator"></div>');
+      }
+    });
+
+    portal.innerHTML = `<div class="ios-menu-hover-pill" aria-hidden="true"></div>${htmlParts.join("")}`;
+
+    const rect = btn.getBoundingClientRect();
+    const minW = cfg.matchWidth ? Math.max(rect.width, 180) : Math.max(rect.width, 200);
+    portal.style.minWidth = `${Math.round(minW)}px`;
+    portal.style.width = cfg.matchWidth ? `${Math.round(rect.width)}px` : "auto";
+    portal.style.left = "0px";
+    portal.style.top = "0px";
+
+    const menuW = portal.offsetWidth;
+    const menuH = portal.offsetHeight;
+    let left = cfg.align === "right" ? (rect.right - menuW) : rect.left;
+    left = Math.max(12, Math.min(window.innerWidth - menuW - 12, left));
+
+    const spaceBelow = window.innerHeight - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    const openUp = menuH > spaceBelow && spaceAbove > spaceBelow;
+    const top = openUp ? Math.max(12, rect.top - menuH - 6) : (rect.bottom + 6);
+
+    portal.classList.toggle("is-up", openUp);
+    portal.style.transformOrigin = `${openUp ? "bottom" : "top"} ${cfg.align === "right" ? "right" : "left"}`;
+    portal.style.left = `${Math.round(left)}px`;
+    portal.style.top = `${Math.round(top)}px`;
+    void portal.offsetWidth;
+    portal.classList.add("is-open");
+    portal.setAttribute("aria-hidden", "false");
+
+    btn.classList.add("is-open");
+    btn.setAttribute("aria-expanded", "true");
+    state.activeMenuSelectId = selectId;
+  }
+
+  Object.keys(IOS_SELECT_MAP).forEach((selectId) => {
+    const cfg = IOS_SELECT_MAP[selectId];
+    $(cfg.btnId)?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openIosMenu(selectId);
+    });
+    $(selectId)?.addEventListener("change", () => syncIosSelect(selectId));
+  });
+
+  $("iosMenuPortal")?.addEventListener("pointermove", (e) => {
+    const portal = $("iosMenuPortal");
+    const hoverPill = portal?.querySelector(":scope > .ios-menu-hover-pill");
+    const item = e.target.closest?.(".ios-menu-item");
+    if (!hoverPill) return;
+    if (!item || item.classList.contains("is-selected")) {
+      hoverPill.style.opacity = "0";
+      return;
+    }
+    hoverPill.style.height = `${item.offsetHeight}px`;
+    hoverPill.style.transform = `translate3d(0, ${item.offsetTop}px, 0)`;
+    hoverPill.style.opacity = "1";
+  });
+
+  $("iosMenuPortal")?.addEventListener("pointerleave", () => {
+    const hoverPill = $("iosMenuPortal")?.querySelector(":scope > .ios-menu-hover-pill");
+    if (hoverPill) hoverPill.style.opacity = "0";
+  });
+
+  $("iosMenuPortal")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const item = e.target.closest(".ios-menu-item");
+    if (!item || !state.activeMenuSelectId) return;
+    const selectId = state.activeMenuSelectId;
+    const sel = $(selectId);
+    const val = item.dataset.value;
+    closeIosMenu();
+    if (sel && sel.value !== val) {
+      sel.value = val;
+      syncIosSelect(selectId);
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    } else if (sel) {
+      syncIosSelect(selectId);
+    }
+  });
+
   function openCalendarPopover() {
+    closeIosMenu();
     const pop = $("iosCalendarPopover");
     const trig = $("dayPickerTrigger");
     if (!pop || !trig) return;
@@ -252,7 +569,9 @@
     const spaceBelow = window.innerHeight - rect.bottom;
     pop.classList.toggle("is-below", spaceBelow >= 300 && spaceAbove < 300);
     renderCalendarPopover();
-    pop.classList.remove("hidden");
+    void pop.offsetWidth;
+    pop.classList.add("is-open");
+    pop.setAttribute("aria-hidden", "false");
     trig.setAttribute("aria-expanded", "true");
     state.calOpen = true;
   }
@@ -260,7 +579,10 @@
   function closeCalendarPopover() {
     const pop = $("iosCalendarPopover");
     const trig = $("dayPickerTrigger");
-    if (pop) pop.classList.add("hidden");
+    if (pop) {
+      pop.classList.remove("is-open");
+      pop.setAttribute("aria-hidden", "true");
+    }
     if (trig) trig.setAttribute("aria-expanded", "false");
     state.calOpen = false;
   }
@@ -309,9 +631,7 @@
     el.textContent = msg;
     $("toastStack").appendChild(el);
     setTimeout(() => {
-      el.style.opacity = "0";
-      el.style.transform = "translateY(6px)";
-      el.style.transition = "opacity 0.22s ease, transform 0.22s ease";
+      el.classList.add("is-leaving");
       setTimeout(() => el.remove(), 240);
     }, 3400);
   }
@@ -336,10 +656,11 @@
     return data;
   }
 
-  function syncRemainingBasisUI() {
+  function syncRemainingBasisUI(animate = true) {
     document.querySelectorAll("#remainingBasisToggle .seg-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.basis === state.remainingBasis);
     });
+    syncSegThumb("remainingBasisToggle", animate);
   }
 
   // ---- Dashboard Fetch & Render Pipeline ----
@@ -355,7 +676,13 @@
       renderAll(data);
     } catch (err) {
       $("daemonLiveDot")?.classList.remove("is-online");
-      $("daemonStatusText").textContent = `连接失败 · ${err.message}`;
+      const statusEl = $("daemonStatusText");
+      if (statusEl) {
+        statusEl.textContent = "连接失败";
+        statusEl.classList.remove("hidden");
+      }
+      const brand = $("brandStatusArea");
+      if (brand) brand.title = `连接失败: ${err.message}`;
     }
   }
 
@@ -376,11 +703,23 @@
     const pollMin = Math.max(1, Math.round((sch.poll_interval_sec || 300) / 60));
     const accounts = data.accounts || [];
     const enabledCount = accounts.filter((a) => a.enabled).length;
-    const trayHint = data.app?.desktop_mode ? " · 托盘常驻" : "";
     $("daemonLiveDot")?.classList.toggle("is-online", running);
-    $("daemonStatusText").textContent = running
-      ? `守护运行中 · ${enabledCount}/${accounts.length} 节点 · 每 ${pollMin} 分钟巡检${trayHint}`
-      : "守护进程未启动";
+    const statusEl = $("daemonStatusText");
+    if (statusEl) {
+      if (running) {
+        statusEl.textContent = "";
+        statusEl.classList.add("hidden");
+      } else {
+        statusEl.textContent = "守护未启动";
+        statusEl.classList.remove("hidden");
+      }
+    }
+    const brand = $("brandStatusArea");
+    if (brand) {
+      brand.title = running
+        ? `后台运行中 · ${enabledCount}/${accounts.length} 个账号 · 每 ${pollMin} 分钟同步`
+        : "后台守护未启动";
+    }
     $("globalCheckinToggle").checked = Boolean(data.settings?.global_checkin_enabled);
   }
 
@@ -390,19 +729,23 @@
     const enabledCount = accounts.filter((a) => a.enabled).length;
     const curVal = state.selectedAccountIds.length === 1 ? state.selectedAccountIds[0] : "ALL";
     sel.innerHTML = [
-      `<option value="ALL" ${curVal === "ALL" ? "selected" : ""}>全部已启用 (${enabledCount})</option>`,
+      `<option value="ALL" data-divider-after="${accounts.length ? "1" : "0"}" ${curVal === "ALL" ? "selected" : ""}>全部已启用 (${enabledCount})</option>`,
       ...accounts.map((a) => {
         const label = a.enabled ? a.name : `${a.name} (已停用)`;
-        return `<option value="${escapeHtml(a.id)}" ${curVal === a.id ? "selected" : ""}>${escapeHtml(label)}</option>`;
+        const dot = !a.enabled ? "off"
+          : (a.last_sync_status === "error" && a.sync_error_severity !== "transient") ? "err"
+          : a.is_local_active ? "blue"
+          : a.gemini_5h_active ? "ok" : "warn";
+        return `<option value="${escapeHtml(a.id)}" data-dot="${dot}" ${curVal === a.id ? "selected" : ""}>${escapeHtml(label)}</option>`;
       }),
     ].join("");
-    $("scopeSelectPill")?.classList.toggle("is-filtered", curVal !== "ALL");
+    syncIosSelect("scopeSelect");
   }
 
   // ---- Hero Analytics Card ----
   function renderHeroPanel(data) {
     const k = data.kpis || {};
-    $("kpiWeeklyVal").textContent = fmtUsd(k.weekly_pool_value_usd);
+    animateKpi("kpiWeeklyVal", k.weekly_pool_value_usd, (v) => fmtUsd(v));
 
     const conf = k.confidence || { level: "none", label: "待采集" };
     const badgeEl = $("kpiConfidence");
@@ -418,12 +761,12 @@
       : data.calibration_mode === "tier_fallback" ? "按池内已校准 Pro 推算"
       : (k.weekly_pool_value_usd ? "当前周期校准" : "");
 
-    $("kpiH5Val").textContent = fmtUsd(k.h5_pool_value_usd);
+    animateKpi("kpiH5Val", k.h5_pool_value_usd, (v) => fmtUsd(v));
     $("kpiRatioSub").textContent = k.ratio_5h_to_weekly != null
       ? `5h / 周扣减比: ${Number(k.ratio_5h_to_weekly).toFixed(2)}×`
       : "5h / 周扣减比: --";
 
-    $("kpiWindowCost").textContent = fmtUsd(k.window_cost_usd);
+    animateKpi("kpiWindowCost", k.window_cost_usd, (v) => fmtUsd(v));
     const wDed = Number(k.window_weekly_deduction_pct || 0).toFixed(1).replace(/\.0$/, "");
     const h5Ded = Number(k.window_h5_deduction_pct || 0).toFixed(1).replace(/\.0$/, "");
     const turnsStr = Number(k.window_turns || 0).toLocaleString("en-US");
@@ -431,7 +774,7 @@
       ? "当期" : "";
     $("kpiWindowSub").textContent = `${dedPrefix}周 -${wDed}% · 5h -${h5Ded}% · ${turnsStr} 轮`;
 
-    $("kpiCacheHit").textContent = k.cache_hit_rate_pct != null ? `${Number(k.cache_hit_rate_pct).toFixed(1)}%` : "--";
+    animateKpi("kpiCacheHit", k.cache_hit_rate_pct, (v) => `${Number(v).toFixed(1)}%`);
     const srcLabels = {
       self_recent: `参考本号近 14 天实测 (${fmtTokensCN(k.structure_tokens)})`,
       local_recent: `参考本机号近 14 天实测 (${fmtTokensCN(k.structure_tokens)})`,
@@ -487,26 +830,41 @@
         `).join("");
   }
 
-  // ---- Local Host Spotlight (iOS Battery Rings + Live Bars) ----
-  function buildRingSvg(pct, hasSnap, baseColor, label) {
-    const r = 27;
-    const circ = 2 * Math.PI * r;
-    const clamped = hasSnap ? Math.max(0, Math.min(100, pct)) : 0;
-    const stroke = !hasSnap ? "var(--text-3)" : clamped < 10 ? "var(--red)" : clamped < 20 ? "var(--orange)" : baseColor;
-    const txt = hasSnap ? `${Math.round(clamped)}%` : "--";
+  // ---- Local Host Spotlight (In-Place Animated iOS Battery Rings + Live Bars) ----
+  const _RING_R = 27;
+  const _RING_CIRC = 2 * Math.PI * _RING_R;
+
+  function buildRingSvg(key, label) {
     return `
-      <div class="ring-widget">
+      <div class="ring-widget" data-ring="${key}">
         <div class="ring-svg-wrap">
-          <svg class="ring-svg" width="68" height="68" viewBox="0 0 68 68" aria-label="${escapeHtml(label)} ${txt}">
-            <circle class="ring-track" cx="34" cy="34" r="${r}" />
-            <circle class="ring-progress" cx="34" cy="34" r="${r}" stroke="${stroke}"
-              stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${(circ * (1 - clamped / 100)).toFixed(2)}" />
+          <svg class="ring-svg" width="68" height="68" viewBox="0 0 68 68" aria-label="${escapeHtml(label)}">
+            <circle class="ring-track" cx="34" cy="34" r="${_RING_R}" />
+            <circle class="ring-progress" cx="34" cy="34" r="${_RING_R}" stroke="var(--text-3)"
+              stroke-dasharray="${_RING_CIRC.toFixed(2)}" stroke-dashoffset="${_RING_CIRC.toFixed(2)}" />
           </svg>
-          <div class="ring-center">${txt}</div>
+          <div class="ring-center">--</div>
         </div>
         <span class="ring-caption">${escapeHtml(label)}</span>
       </div>
     `;
+  }
+
+  function updateRingEl(container, key, pct, hasSnap, baseColor, label) {
+    const w = container.querySelector(`.ring-widget[data-ring="${key}"]`);
+    if (!w) return;
+    const clamped = hasSnap ? Math.max(0, Math.min(100, pct)) : 0;
+    const stroke = !hasSnap ? "var(--text-3)" : clamped < 10 ? "var(--red)" : clamped < 20 ? "var(--orange)" : baseColor;
+    const txt = hasSnap ? `${Math.round(clamped)}%` : "--";
+    const circEl = w.querySelector(".ring-progress");
+    const centerEl = w.querySelector(".ring-center");
+    const svgEl = w.querySelector(".ring-svg");
+    if (circEl) {
+      circEl.setAttribute("stroke", stroke);
+      circEl.setAttribute("stroke-dashoffset", (_RING_CIRC * (1 - clamped / 100)).toFixed(2));
+    }
+    if (centerEl) centerEl.textContent = txt;
+    if (svgEl) svgEl.setAttribute("aria-label", `${label} ${txt}`);
   }
 
   function renderLocalHostPanel(lh, accounts) {
@@ -520,9 +878,12 @@
     pill.className = `capsule ${suspect ? "capsule-orange" : "capsule-blue"}`;
 
     $("localBindSelect").innerHTML = accounts.map((a) => {
-      const label = a.email ? `${a.name} (${maskEmail(a.email)})` : a.name;
-      return `<option value="${escapeHtml(a.id)}" ${a.id === lh.active_account_id ? "selected" : ""}>${escapeHtml(label)}</option>`;
+      const masked = a.email ? maskEmail(a.email) : "";
+      const display = masked ? `${a.name} (${masked})` : a.name;
+      const dot = !a.enabled ? "off" : a.id === lh.active_account_id ? "blue" : "ok";
+      return `<option value="${escapeHtml(a.id)}" data-dot="${dot}" data-sub="${escapeHtml(masked)}" data-display="${escapeHtml(display)}" ${a.id === lh.active_account_id ? "selected" : ""}>${escapeHtml(a.name)}</option>`;
     }).join("");
+    syncIosSelect("localBindSelect");
 
     const card = $("localHostCard");
     card.classList.toggle("is-suspect", suspect);
@@ -537,45 +898,103 @@
     const p3W = snap?.p3_weekly_rem != null ? fmtPct(snap.p3_weekly_rem, 0) : "--";
     const p35 = snap?.p3_5h_rem != null ? fmtPct(snap.p3_5h_rem, 0) : "--";
     const hasErr = lh.last_sync_status === "error" && lh.last_sync_error;
+    const modeSig = suspect ? "suspect" : "normal";
+    const firstBuild = state.localCardMode !== modeSig || !card.querySelector(".local-spotlight-grid");
 
-    const switchAlertHtml = suspect ? `
-      <div class="switch-alert-box">
-        <div class="switch-alert-title">检测到本机可能已切换账号，已暂停写入原账号</div>
-        <div class="switch-alert-desc">${escapeHtml(maskEmailsInText(lh.switch_reason || "请确认当前本机登录的是账号池中的哪一个账号："))}</div>
-        <div class="switch-quick-btns">
-          ${accounts.map((a) =>
-            `<button class="pill-btn ${a.id === lh.active_account_id ? "pill-ghost" : "pill-secondary"} pill-sm local-quick-bind-btn" data-id="${escapeHtml(a.id)}">${a.id === lh.active_account_id ? "仍归属 " : "归属为 "}${escapeHtml(a.name)}</button>`
-          ).join("")}
-        </div>
-      </div>
-    ` : "";
-
-    card.innerHTML = `
-      ${switchAlertHtml}
-      <div class="local-spotlight-grid">
-        <div class="local-id-block">
-          <div class="local-acc-row">
-            <span class="status-dot ${hasErr ? "dot-err" : suspect ? "dot-warn" : g5Cd.active ? "dot-ok" : "dot-warn"}"></span>
-            <span class="local-acc-name">${escapeHtml(suspect ? "待确认（新登录账号）" : (lh.active_account_name || "未绑定"))}</span>
-            <span class="capsule capsule-blue">本机 Windows agy</span>
-            ${snap ? `<span class="capsule ${g5Cd.active ? "capsule-green" : "capsule-orange"}">${g5Cd.active ? "5h 周期运行中" : "待 5h 签到"}</span>` : ""}
+    if (firstBuild) {
+      state.localCardMode = modeSig;
+      card.innerHTML = `
+        <div class="local-switch-slot"></div>
+        <div class="local-spotlight-grid">
+          <div class="local-id-block"></div>
+          <div class="rings-pair">
+            ${buildRingSvg("5h", "5h 池")}
+            ${buildRingSvg("weekly", "周池")}
           </div>
-          <div class="local-meta-row">
-            <span>${lh.active_account_email ? escapeHtml(maskEmail(lh.active_account_email)) : "未备注邮箱"}</span>
-            <span>同步 ${fmtLocalTime(lh.last_sync_at)}</span>
-            <span>3P 周 ${p3W} · 5h ${p35}</span>
+          <div class="quota-bars">
+            <div class="quota-row" data-qrow="5h">
+              <div class="quota-row-head">
+                <span class="quota-label">Gemini 5h 池 <span class="quota-pct">--</span></span>
+                <span class="quota-countdown">未同步</span>
+              </div>
+              <div class="bar-track"><div class="bar-fill fill-5h" style="width:0%"></div></div>
+            </div>
+            <div class="quota-row" data-qrow="weekly">
+              <div class="quota-row-head">
+                <span class="quota-label">Gemini 周池 <span class="quota-pct">--</span></span>
+                <span class="quota-countdown">未同步</span>
+              </div>
+              <div class="bar-track"><div class="bar-fill fill-weekly" style="width:0%"></div></div>
+            </div>
           </div>
-          ${hasErr ? `<div class="acc-error-banner">${escapeHtml(maskEmailsInText(lh.last_sync_error))}</div>` : ""}
         </div>
+      `;
+    }
 
-        <div class="rings-pair">
-          ${buildRingSvg(g5Pct, Boolean(snap && g5Rem != null), "var(--blue)", "5h 池")}
-          ${buildRingSvg(gwPct, Boolean(snap && gwRem != null), "var(--green)", "周池")}
+    const switchSlot = card.querySelector(".local-switch-slot");
+    if (switchSlot) {
+      switchSlot.innerHTML = suspect ? `
+        <div class="switch-alert-box">
+          <div class="switch-alert-title">检测到本机可能已切换账号，已暂停写入原账号</div>
+          <div class="switch-alert-desc">${escapeHtml(maskEmailsInText(lh.switch_reason || "请确认当前本机登录的是账号池中的哪一个账号："))}</div>
+          <div class="switch-quick-btns">
+            ${accounts.map((a) =>
+              `<button class="pill-btn ${a.id === lh.active_account_id ? "pill-ghost" : "pill-secondary"} pill-sm local-quick-bind-btn" data-id="${escapeHtml(a.id)}">${a.id === lh.active_account_id ? "仍归属 " : "归属为 "}${escapeHtml(a.name)}</button>`
+            ).join("")}
+          </div>
         </div>
+      ` : "";
+    }
 
-        ${buildQuotaBarsHtml(snap, g5Rem, gwRem, g5Cd, gwCd, Boolean(!g5Cd.active && snap))}
-      </div>
-    `;
+    const idBlock = card.querySelector(".local-id-block");
+    if (idBlock) {
+      idBlock.innerHTML = `
+        <div class="local-acc-row">
+          <span class="status-dot ${hasErr ? "dot-err" : suspect ? "dot-warn" : g5Cd.active ? "dot-ok" : "dot-warn"}"></span>
+          <span class="local-acc-name">${escapeHtml(suspect ? "待确认（新登录账号）" : (lh.active_account_name || "未绑定"))}</span>
+          <span class="capsule capsule-blue">本机 Windows agy</span>
+          ${snap ? `<span class="capsule ${g5Cd.active ? "capsule-green" : "capsule-orange"}">${g5Cd.active ? "5h 周期运行中" : "待 5h 签到"}</span>` : ""}
+        </div>
+        <div class="local-meta-row">
+          <span>${lh.active_account_email ? escapeHtml(maskEmail(lh.active_account_email)) : "未备注邮箱"}</span>
+          <span>同步 ${fmtLocalTime(lh.last_sync_at)}</span>
+          <span>3P 周 ${p3W} · 5h ${p35}</span>
+        </div>
+        ${hasErr ? `<div class="acc-error-banner">${escapeHtml(maskEmailsInText(lh.last_sync_error))}</div>` : ""}
+      `;
+    }
+
+    const applyMeters = () => {
+      updateRingEl(card, "5h", g5Pct, Boolean(snap && g5Rem != null), "var(--blue)", "5h 池");
+      updateRingEl(card, "weekly", gwPct, Boolean(snap && gwRem != null), "var(--green)", "周池");
+      const r5 = card.querySelector('.quota-row[data-qrow="5h"]');
+      if (r5) {
+        r5.querySelector(".quota-pct").textContent = fmtPct(g5Rem);
+        const cd5 = r5.querySelector(".quota-countdown");
+        cd5.textContent = g5Cd.text;
+        cd5.classList.toggle("is-amber", Boolean(!g5Cd.active && snap));
+        cd5.dataset.countdownIso = g5Cd.active ? (snap?.gemini_5h_reset || "") : "";
+        const bf5 = r5.querySelector(".bar-fill");
+        bf5.className = `bar-fill ${g5Pct < 20 && snap ? "fill-low" : "fill-5h"}`;
+        bf5.style.width = `${g5Pct}%`;
+      }
+      const rw = card.querySelector('.quota-row[data-qrow="weekly"]');
+      if (rw) {
+        rw.querySelector(".quota-pct").textContent = fmtPct(gwRem);
+        const cdw = rw.querySelector(".quota-countdown");
+        cdw.textContent = gwCd.text;
+        cdw.dataset.countdownIso = gwCd.active ? (snap?.gemini_weekly_reset || "") : "";
+        const bfw = rw.querySelector(".bar-fill");
+        bfw.className = `bar-fill ${gwPct < 20 && snap ? "fill-low" : "fill-weekly"}`;
+        bfw.style.width = `${gwPct}%`;
+      }
+    };
+
+    if (firstBuild) {
+      requestAnimationFrame(() => requestAnimationFrame(applyMeters));
+    } else {
+      applyMeters();
+    }
   }
 
   // ---- Pool Insights + Live 5-Hour Stagger Clock Timeline ----
@@ -858,15 +1277,27 @@
         : `${rName}样本不足，结构参考近 14 天实测`;
     }
 
-    const segs = [
-      { cls: "seg-cache", pct: sCache, title: `缓存读取 ${sCache.toFixed(1)}%` },
-      { cls: "seg-input", pct: sInput, title: `新鲜输入 ${sInput.toFixed(1)}%` },
-      { cls: "seg-output", pct: sOutput, title: `输出/思考 ${sOutput.toFixed(1)}%` },
-    ].filter((s) => s.pct > 0.05);
-
-    $("billingMixBar").innerHTML = segs
-      .map((s) => `<div class="storage-seg ${s.cls}" style="width:${s.pct.toFixed(2)}%" title="${escapeHtml(s.title)}"></div>`)
-      .join("");
+    const mixBar = $("billingMixBar");
+    const segDefs = [
+      { key: "cache", cls: "seg-cache", pct: sCache, title: `缓存读取 ${sCache.toFixed(1)}%` },
+      { key: "input", cls: "seg-input", pct: sInput, title: `新鲜输入 ${sInput.toFixed(1)}%` },
+      { key: "output", cls: "seg-output", pct: sOutput, title: `输出/思考 ${sOutput.toFixed(1)}%` },
+    ];
+    if (mixBar && mixBar.children.length !== 3) {
+      mixBar.innerHTML = segDefs
+        .map((s) => `<div class="storage-seg ${s.cls}" data-seg="${s.key}" style="width:0%"></div>`)
+        .join("");
+      void mixBar.offsetWidth;
+    }
+    if (mixBar) {
+      segDefs.forEach((s) => {
+        const segEl = mixBar.querySelector(`[data-seg="${s.key}"]`);
+        if (!segEl) return;
+        segEl.style.width = s.pct > 0.05 ? `${s.pct.toFixed(2)}%` : "0%";
+        segEl.style.minWidth = s.pct > 0.05 ? "3px" : "0";
+        segEl.title = s.title;
+      });
+    }
 
     $("billingMixLegend").innerHTML = `
       <span class="legend-item"><i class="legend-dot seg-cache"></i>缓存 ${sCache.toFixed(1)}% (${fmtTokensCN(mix.cache_read_tokens || 0)})</span>
@@ -879,12 +1310,17 @@
       : ((data.chart_daily_series && data.chart_daily_series.length) ? data.chart_daily_series : (data.daily_series || []));
     const chartEl = $("dailySpendChart");
     if (!series.length) {
+      state.chartSig = "";
       chartEl.innerHTML = `<div class="empty-cell">当前时间窗口暂无消耗日志</div>`;
       chartEl.onmousemove = null;
       chartEl.onmouseleave = null;
       chartEl.onclick = null;
     } else {
       const sliced = series.slice(-14);
+      const sig = sliced.map((d) => `${d.day}:${Number(d.cost_usd || 0).toFixed(2)}`).join("|");
+      const selDay = state.selectedDay;
+      const hasSelInChart = Boolean(selDay && sliced.some((d) => d.day === selDay));
+      const sameData = sig === state.chartSig && chartEl.querySelector(".chart-svg");
       const maxCost = Math.max(...sliced.map((d) => Number(d.cost_usd || 0)), 0.01);
       const niceMax = maxCost >= 10 ? Math.ceil(maxCost / 5) * 5 : Math.ceil(maxCost * 2) / 2;
       const w = 480, h = 162, padL = 6, padR = 42, padT = 16, padB = 24;
@@ -893,72 +1329,82 @@
       const step = plotW / sliced.length;
       const barW = Math.max(10, Math.min(24, step * 0.56));
       const labelStride = sliced.length > 10 ? 2 : 1;
-      const selDay = state.selectedDay;
-      const hasSelInChart = Boolean(selDay && sliced.some((d) => d.day === selDay));
 
-      const gridLines = [0, 0.5, 1].map((ratio) => {
-        const gy = padT + plotH * (1 - ratio);
-        const lbl = ratio === 0 ? "$0" : fmtUsd(niceMax * ratio, niceMax >= 20 ? 0 : 1);
-        return `
-          <line x1="${padL}" y1="${gy.toFixed(1)}" x2="${(w - padR).toFixed(1)}" y2="${gy.toFixed(1)}"
-            stroke="var(--hairline-strong)" stroke-width="0.7" ${ratio > 0 ? 'stroke-dasharray="3 4"' : ""}/>
-          <text x="${(w - padR + 6).toFixed(1)}" y="${(gy + 3.5).toFixed(1)}" fill="var(--text-3)" font-size="9.5" font-family="var(--font-mono)">${lbl}</text>
+      if (!sameData) {
+        state.chartSig = sig;
+        const gridLines = [0, 0.5, 1].map((ratio) => {
+          const gy = padT + plotH * (1 - ratio);
+          const lbl = ratio === 0 ? "$0" : fmtUsd(niceMax * ratio, niceMax >= 20 ? 0 : 1);
+          return `
+            <line x1="${padL}" y1="${gy.toFixed(1)}" x2="${(w - padR).toFixed(1)}" y2="${gy.toFixed(1)}"
+              stroke="var(--hairline-strong)" stroke-width="0.7" ${ratio > 0 ? 'stroke-dasharray="3 4"' : ""}/>
+            <text x="${(w - padR + 6).toFixed(1)}" y="${(gy + 3.5).toFixed(1)}" fill="var(--text-3)" font-size="9.5" font-family="var(--font-mono)">${lbl}</text>
+          `;
+        }).join("");
+
+        const barsHtml = sliced.map((d, i) => {
+          const val = Number(d.cost_usd || 0);
+          const bh = Math.max(4, (val / niceMax) * plotH);
+          const cx = padL + i * step + step / 2;
+          const x = cx - barW / 2;
+          const y = padT + (plotH - bh);
+          const rx = Math.min(5, barW / 2);
+          const isSel = Boolean(selDay && d.day === selDay);
+          const showLbl = isSel || i % labelStride === 0 || i === sliced.length - 1;
+          const baseOp = hasSelInChart ? (isSel ? "1" : "0.36") : "0.88";
+          const bgOp = isSel ? "0.9" : "0";
+          return `
+            <g>
+              <rect class="chart-col-bg" data-day="${escapeHtml(d.day || "")}" x="${(padL + i * step + 2).toFixed(1)}" y="${padT}" width="${Math.max(4, step - 4).toFixed(1)}" height="${plotH}" rx="6" fill="var(--fill-hover)" opacity="${bgOp}"/>
+              <rect class="chart-bar-pill is-entering" style="animation-delay:${i * 18}ms" data-day="${escapeHtml(d.day || "")}" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="${rx.toFixed(1)}" fill="${isSel ? "url(#iosBarGradActive)" : "url(#iosBarGrad)"}" opacity="${baseOp}"/>
+              <text class="chart-day-lbl" data-day="${escapeHtml(d.day || "")}" data-default-show="${(i % labelStride === 0 || i === sliced.length - 1) ? "1" : "0"}" x="${cx.toFixed(1)}" y="${(h - 6).toFixed(1)}" text-anchor="middle" fill="${isSel ? "var(--blue)" : "var(--text-3)"}" font-weight="${isSel ? "700" : "400"}" font-size="9.5" font-family="var(--font-mono)" opacity="${showLbl ? "1" : "0"}">${escapeHtml(String(d.day || "").slice(5))}</text>
+              <rect class="chart-hit" data-idx="${i}" data-day="${escapeHtml(d.day || "")}" data-cx="${cx.toFixed(1)}" data-y="${y.toFixed(1)}" x="${(padL + i * step).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${plotH}" fill="transparent"/>
+            </g>
+          `;
+        }).join("");
+
+        chartEl.innerHTML = `
+          <svg class="chart-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="每日消耗柱状图">
+            <defs>
+              <linearGradient id="iosBarGrad" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="var(--teal)"/>
+                <stop offset="100%" stop-color="var(--blue)"/>
+              </linearGradient>
+              <linearGradient id="iosBarGradActive" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="var(--blue)"/>
+                <stop offset="100%" stop-color="var(--indigo)"/>
+              </linearGradient>
+            </defs>
+            ${gridLines}
+            ${barsHtml}
+          </svg>
+          <div class="chart-tooltip" id="chartTooltip" aria-hidden="true"></div>
         `;
-      }).join("");
-
-      const barsHtml = sliced.map((d, i) => {
-        const val = Number(d.cost_usd || 0);
-        const bh = Math.max(4, (val / niceMax) * plotH);
-        const cx = padL + i * step + step / 2;
-        const x = cx - barW / 2;
-        const y = padT + (plotH - bh);
-        const rx = Math.min(5, barW / 2);
-        const isSel = Boolean(selDay && d.day === selDay);
-        const showLbl = isSel || i % labelStride === 0 || i === sliced.length - 1;
-        const baseOp = hasSelInChart ? (isSel ? "1" : "0.36") : "0.88";
-        const bgOp = isSel ? "0.9" : "0";
-        return `
-          <g>
-            <rect class="chart-col-bg" data-day="${escapeHtml(d.day || "")}" x="${(padL + i * step + 2).toFixed(1)}" y="${padT}" width="${Math.max(4, step - 4).toFixed(1)}" height="${plotH}" rx="6" fill="var(--fill-hover)" opacity="${bgOp}"/>
-            <rect class="chart-bar-pill" data-day="${escapeHtml(d.day || "")}" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="${rx.toFixed(1)}" fill="${isSel ? "url(#iosBarGradActive)" : "url(#iosBarGrad)"}" opacity="${baseOp}"/>
-            ${showLbl ? `<text x="${cx.toFixed(1)}" y="${(h - 6).toFixed(1)}" text-anchor="middle" fill="${isSel ? "var(--blue)" : "var(--text-3)"}" font-weight="${isSel ? "700" : "400"}" font-size="9.5" font-family="var(--font-mono)">${escapeHtml(String(d.day || "").slice(5))}</text>` : ""}
-            <rect class="chart-hit" data-idx="${i}" data-day="${escapeHtml(d.day || "")}" data-cx="${cx.toFixed(1)}" data-y="${y.toFixed(1)}" x="${(padL + i * step).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${plotH}" fill="transparent"/>
-          </g>
-        `;
-      }).join("");
-
-      chartEl.innerHTML = `
-        <svg class="chart-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="每日消耗柱状图">
-          <defs>
-            <linearGradient id="iosBarGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="var(--teal)"/>
-              <stop offset="100%" stop-color="var(--blue)"/>
-            </linearGradient>
-            <linearGradient id="iosBarGradActive" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="var(--blue)"/>
-              <stop offset="100%" stop-color="var(--indigo)"/>
-            </linearGradient>
-          </defs>
-          ${gridLines}
-          ${barsHtml}
-        </svg>
-        <div class="chart-tooltip" id="chartTooltip" aria-hidden="true"></div>
-      `;
+      }
 
       const tooltip = $("chartTooltip");
       const barEls = chartEl.querySelectorAll(".chart-bar-pill");
       const bgEls = chartEl.querySelectorAll(".chart-col-bg");
+      const lblEls = chartEl.querySelectorAll(".chart-day-lbl");
 
       const restoreBars = () => {
         barEls.forEach((b) => {
           const isSel = Boolean(selDay && b.dataset.day === selDay);
+          b.setAttribute("fill", isSel ? "url(#iosBarGradActive)" : "url(#iosBarGrad)");
           b.setAttribute("opacity", hasSelInChart ? (isSel ? "1" : "0.36") : "0.88");
         });
         bgEls.forEach((g) => {
           const isSel = Boolean(selDay && g.dataset.day === selDay);
           g.setAttribute("opacity", isSel ? "0.9" : "0");
         });
+        lblEls.forEach((t) => {
+          const isSel = Boolean(selDay && t.dataset.day === selDay);
+          t.setAttribute("fill", isSel ? "var(--blue)" : "var(--text-3)");
+          t.setAttribute("font-weight", isSel ? "700" : "400");
+          t.setAttribute("opacity", (isSel || t.dataset.defaultShow === "1") ? "1" : "0");
+        });
       };
+      if (sameData) restoreBars();
 
       chartEl.onmousemove = (e) => {
         const hit = e.target.closest?.(".chart-hit");
@@ -1154,6 +1600,8 @@
     $("accEmail").value = acc ? (acc.email || "") : "";
     $("accTransport").value = acc ? (acc.transport === "local" ? "local_only" : acc.transport) : "local_only";
     $("accCheckinModel").value = acc ? (acc.checkin_model || "gemini-4-hydrogen-low") : "gemini-4-hydrogen-low";
+    syncIosSelect("accTransport");
+    syncIosSelect("accCheckinModel");
     $("accEnabled").checked = acc ? Boolean(acc.enabled) : true;
     $("accCheckinEnabled").checked = acc ? Boolean(acc.checkin_enabled) : true;
     $("accCheckin3pEnabled").checked = acc ? Boolean(acc.checkin_3p_enabled) : false;
@@ -1166,13 +1614,21 @@
     $("testConnResult").textContent = "";
 
     renderTransportFields($("accTransport").value, accCfg);
-    $("accountModalBackdrop").classList.remove("hidden");
+    const bd = $("accountModalBackdrop");
+    bd.classList.add("is-open");
+    bd.setAttribute("aria-hidden", "false");
   }
 
-  const closeAccountModal = () => $("accountModalBackdrop").classList.add("hidden");
+  const closeAccountModal = () => {
+    closeIosMenu();
+    const bd = $("accountModalBackdrop");
+    bd.classList.remove("is-open");
+    bd.setAttribute("aria-hidden", "true");
+  };
 
   // ---- Tabbed Settings Sheet ----
-  function switchSettingsTab(tab) {
+  function switchSettingsTab(tab, animate = true) {
+    closeIosMenu();
     state.settingsTab = tab;
     document.querySelectorAll("#settingsTabs .seg-btn").forEach((b) => {
       const on = b.dataset.tab === tab;
@@ -1182,6 +1638,7 @@
     document.querySelectorAll("#settingsForm .settings-pane").forEach((pane) => {
       pane.classList.toggle("hidden", pane.dataset.pane !== tab);
     });
+    syncSegThumb("settingsTabs", animate);
   }
 
   async function openSettingsModal() {
@@ -1207,6 +1664,7 @@
 
       $("setAlertThreshold").value = settings.alert_failure_threshold ?? 3;
       $("setWebhookType").value = settings.alert_webhook_type || "auto";
+      syncIosSelect("setWebhookType");
       $("setWebhookUrl").value = settings.alert_webhook_url || "";
       $("setTgChatId").value = settings.alert_telegram_chat_id || "";
 
@@ -1216,14 +1674,22 @@
       $("installStatuslineBtn").textContent = state.dashboard?.local_host?.statusline_installed
         ? "✓ 已启用 agy 邮箱自动上报" : "启用 agy 邮箱自动上报";
 
-      switchSettingsTab(state.settingsTab);
-      $("settingsModalBackdrop").classList.remove("hidden");
+      switchSettingsTab(state.settingsTab, false);
+      const bd = $("settingsModalBackdrop");
+      bd.classList.add("is-open");
+      bd.setAttribute("aria-hidden", "false");
+      requestAnimationFrame(() => syncSegThumb("settingsTabs", false));
     } catch (err) {
       toast(`加载设置失败: ${err.message}`, "err");
     }
   }
 
-  const closeSettingsModal = () => $("settingsModalBackdrop").classList.add("hidden");
+  const closeSettingsModal = () => {
+    closeIosMenu();
+    const bd = $("settingsModalBackdrop");
+    bd.classList.remove("is-open");
+    bd.setAttribute("aria-hidden", "true");
+  };
 
   // ---- Delegated Container Events (Zero Listener Churn Across Refreshes) ----
   $("scopeSelect")?.addEventListener("change", (e) => {
@@ -1347,6 +1813,7 @@
       c.classList.toggle("active", c === btn);
       c.setAttribute("aria-selected", c === btn ? "true" : "false");
     });
+    syncSegThumb("poolChips", true);
     loadDashboard();
   });
 
@@ -1359,8 +1826,9 @@
       c.classList.toggle("active", c === btn);
       c.setAttribute("aria-selected", c === btn ? "true" : "false");
     });
+    syncSegThumb("rangeChips", true);
     state.remainingBasis = state.timeRange === "current_5h" ? "5h" : "weekly";
-    syncRemainingBasisUI();
+    syncRemainingBasisUI(true);
     loadDashboard();
   });
 
@@ -1374,7 +1842,7 @@
     e.stopPropagation();
     state.calMonth -= 1;
     if (state.calMonth < 0) { state.calMonth = 11; state.calYear -= 1; }
-    renderCalendarPopover();
+    renderCalendarPopover("prev");
   });
 
   $("calNextMonth")?.addEventListener("click", (e) => {
@@ -1383,7 +1851,7 @@
     if (state.calYear > todayDate.getFullYear() || (state.calYear === todayDate.getFullYear() && state.calMonth >= todayDate.getMonth())) return;
     state.calMonth += 1;
     if (state.calMonth > 11) { state.calMonth = 0; state.calYear += 1; }
-    renderCalendarPopover();
+    renderCalendarPopover("next");
   });
 
   $("calDaysGrid")?.addEventListener("click", (e) => {
@@ -1407,7 +1875,18 @@
 
   document.addEventListener("click", () => {
     if (state.calOpen) closeCalendarPopover();
+    if (state.activeMenuSelectId) closeIosMenu();
   });
+
+  window.addEventListener("resize", () => {
+    if (state.activeMenuSelectId) closeIosMenu();
+    if (state.calOpen) closeCalendarPopover();
+    syncAllSegThumbs(false);
+  });
+
+  window.addEventListener("scroll", (e) => {
+    if (state.activeMenuSelectId && e.target !== $("iosMenuPortal")) closeIosMenu();
+  }, true);
 
   $("prevDayBtn")?.addEventListener("click", () => {
     const bounds = state.dashboard?.available_date_bounds || {};
@@ -1432,6 +1911,7 @@
     if (!btn) return;
     state.mixBasis = btn.dataset.mix;
     document.querySelectorAll("#mixBasisToggle .seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+    syncSegThumb("mixBasisToggle", true);
     if (state.dashboard) renderHeroPanel(state.dashboard);
   });
 
@@ -1439,7 +1919,7 @@
     const btn = e.target.closest(".seg-btn");
     if (!btn) return;
     state.remainingBasis = btn.dataset.basis;
-    syncRemainingBasisUI();
+    syncRemainingBasisUI(true);
     if (state.dashboard) renderHeroPanel(state.dashboard);
   });
 
@@ -1493,12 +1973,12 @@
     }
   });
 
-  $("themeToggleBtn").addEventListener("click", () => applyTheme(state.theme === "dark" ? "light" : "dark", true));
+  $("themeToggleBtn").addEventListener("click", () => applyTheme(state.theme === "dark" ? "light" : "dark", true, true));
 
   $("maskEmailBtn").addEventListener("click", () => {
     state.maskEmails = !state.maskEmails;
     try { localStorage.setItem(MASK_KEY, state.maskEmails ? "1" : "0"); } catch {}
-    syncMaskEmailUI();
+    syncMaskEmailUI(true);
     if (state.dashboard) renderAll(state.dashboard);
   });
 
@@ -1560,9 +2040,10 @@
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      if (state.calOpen) closeCalendarPopover();
-      if (!$("accountModalBackdrop").classList.contains("hidden")) closeAccountModal();
-      if (!$("settingsModalBackdrop").classList.contains("hidden")) closeSettingsModal();
+      if (state.activeMenuSelectId) { closeIosMenu(); return; }
+      if (state.calOpen) { closeCalendarPopover(); return; }
+      if ($("accountModalBackdrop").classList.contains("is-open")) closeAccountModal();
+      if ($("settingsModalBackdrop").classList.contains("is-open")) closeSettingsModal();
       return;
     }
     const tag = document.activeElement?.tagName;
@@ -1749,8 +2230,12 @@
   });
 
   // ---- Boot & Desktop Ready Handshake ----
-  applyTheme(state.theme, false);
+  applyTheme(state.theme, false, false);
   syncMaskEmailUI();
+  requestAnimationFrame(() => syncAllSegThumbs(false));
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(() => syncAllSegThumbs(false));
+  }
 
   let _firstPaintNotified = false;
   function notifyDesktopWindowReady() {

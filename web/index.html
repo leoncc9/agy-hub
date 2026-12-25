@@ -18,15 +18,15 @@
   <!-- Sticky Translucent Frosted Navigation Bar -->
   <header class="navbar">
     <div class="navbar-inner">
-      <div class="brand-area">
+      <div class="brand-area" id="brandStatusArea" title="正在连接后台...">
         <div class="brand-squircle" aria-hidden="true">
           <img src="/app-icon.png" alt="" width="38" height="38" />
         </div>
         <div class="brand-copy">
-          <div class="brand-title">AGY Hub</div>
-          <div class="brand-sub">
+          <div class="brand-title-row">
+            <span class="brand-title">AGY Hub</span>
             <span class="live-dot" id="daemonLiveDot" aria-hidden="true"></span>
-            <span id="daemonStatusText">正在连接后台守护...</span>
+            <span class="brand-alert hidden" id="daemonStatusText"></span>
           </div>
         </div>
       </div>
@@ -77,11 +77,14 @@
   <main class="app-shell">
     <!-- Filter Strip: Account Scope Dropdown + Apple UISegmentedControls -->
     <section class="filter-bar" aria-label="统计范围与时间筛选">
-      <label class="ios-select-pill scope-select-pill" id="scopeSelectPill" title="按单个账号或全部已启用账号筛选统计看板">
-        <span class="select-prefix">范围</span>
-        <select id="scopeSelect" class="inline-select" aria-label="统计范围"></select>
-        <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
-      </label>
+      <div class="ios-select-host" id="scopeSelectHost">
+        <button type="button" class="ios-select-pill scope-select-pill" id="scopeSelectBtn" aria-haspopup="listbox" aria-expanded="false" title="按单个账号或全部已启用账号筛选统计看板">
+          <span class="select-prefix">范围</span>
+          <span class="select-value" id="scopeSelectVal">全部已启用</span>
+          <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+        </button>
+        <select id="scopeSelect" class="ios-select-hidden" tabindex="-1" aria-hidden="true"></select>
+      </div>
       <div class="filter-segments">
         <div class="seg-control" id="poolChips" role="tablist" aria-label="模型池">
           <button class="seg-btn active" data-pool="gemini" role="tab" aria-selected="true">Gemini</button>
@@ -186,11 +189,14 @@
           <span class="capsule capsule-muted" id="localMatchPill">检测中...</span>
         </div>
         <div class="local-head-controls">
-          <label class="ios-select-pill" title="切换本机当前登录对应的账号">
-            <span class="select-prefix">当前</span>
-            <select id="localBindSelect" class="inline-select"></select>
-            <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
-          </label>
+          <div class="ios-select-host" id="localBindSelectHost">
+            <button type="button" class="ios-select-pill" id="localBindSelectBtn" aria-haspopup="listbox" aria-expanded="false" title="切换本机当前登录对应的账号">
+              <span class="select-prefix">当前</span>
+              <span class="select-value" id="localBindSelectVal">--</span>
+              <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
+            <select id="localBindSelect" class="ios-select-hidden" tabindex="-1" aria-hidden="true"></select>
+          </div>
           <button class="pill-btn pill-secondary pill-sm" id="localSyncBtn">同步本机</button>
           <button class="pill-btn pill-primary pill-sm" id="localCheckinBtn">本机立即签到</button>
         </div>
@@ -246,7 +252,7 @@
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="3"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
                   <span class="day-picker-label" id="spendDateLabel">按日查看</span>
                 </button>
-                <div class="cal-popover hidden" id="iosCalendarPopover" role="dialog" aria-label="选择日期">
+                <div class="cal-popover" id="iosCalendarPopover" role="dialog" aria-label="选择日期" aria-hidden="true">
                   <div class="cal-head">
                     <span class="cal-month-title" id="calMonthTitle">2026年 12月</span>
                     <div class="cal-nav">
@@ -289,7 +295,7 @@
   </main>
 
   <!-- ACCOUNT CONFIG SHEET -->
-  <div class="sheet-backdrop hidden" id="accountModalBackdrop" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle">
+  <div class="sheet-backdrop" id="accountModalBackdrop" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle" aria-hidden="true">
     <div class="sheet">
       <div class="sheet-head">
         <h3 id="accountModalTitle">配置 Pro 账号节点</h3>
@@ -305,9 +311,13 @@
         </div>
 
         <div class="form-grid two-col">
-          <label class="field">
+          <div class="field">
             <span>后台节点方式</span>
-            <select id="accTransport">
+            <button type="button" class="ios-field-select" id="accTransportBtn" aria-haspopup="listbox" aria-expanded="false">
+              <span class="select-value" id="accTransportVal">仅本机</span>
+              <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
+            <select id="accTransport" class="ios-select-hidden" tabindex="-1" aria-hidden="true">
               <option value="local_only">仅本机</option>
               <option value="instabox">InstaBox 工作机</option>
               <option value="wsl">WSL 多用户（推荐）</option>
@@ -316,17 +326,21 @@
               <option value="http_pull">HTTP Pull（拉取远端 Agent）</option>
               <option value="http_push">HTTP Push（远端 Agent 上报）</option>
             </select>
-          </label>
-          <label class="field">
+          </div>
+          <div class="field">
             <span>签到模型 (Gemini 池)</span>
-            <select id="accCheckinModel">
+            <button type="button" class="ios-field-select" id="accCheckinModelBtn" aria-haspopup="listbox" aria-expanded="false">
+              <span class="select-value" id="accCheckinModelVal">gemini-4-hydrogen-low（默认）</span>
+              <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
+            <select id="accCheckinModel" class="ios-select-hidden" tabindex="-1" aria-hidden="true">
               <option value="gemini-4-hydrogen-low">gemini-4-hydrogen-low（默认）</option>
               <option value="gemini-helium-low">gemini-helium-low</option>
               <option value="gemini-4-hydrogen-medium">gemini-4-hydrogen-medium</option>
               <option value="gemini-helium-medium">gemini-helium-medium</option>
               <option value="gemini-4-neon-low">gemini-4-neon-low</option>
             </select>
-          </label>
+          </div>
         </div>
 
         <div id="transportFieldsBox" class="inset-group transport-box"></div>
@@ -364,7 +378,7 @@
   </div>
 
   <!-- TABBED SETTINGS SHEET -->
-  <div class="sheet-backdrop hidden" id="settingsModalBackdrop" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+  <div class="sheet-backdrop" id="settingsModalBackdrop" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle" aria-hidden="true">
     <div class="sheet sheet-wide">
       <div class="sheet-head">
         <h3 id="settingsModalTitle">设置</h3>
@@ -428,9 +442,13 @@
           <div class="inset-group pane-fields">
             <div class="form-grid three-col">
               <label class="field"><span>连续失败告警阈值 (次)</span><input type="number" id="setAlertThreshold" min="1" max="20" /></label>
-              <label class="field">
+              <div class="field">
                 <span>Webhook 类型</span>
-                <select id="setWebhookType">
+                <button type="button" class="ios-field-select" id="setWebhookTypeBtn" aria-haspopup="listbox" aria-expanded="false">
+                  <span class="select-value" id="setWebhookTypeVal">自动按 URL 识别</span>
+                  <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+                <select id="setWebhookType" class="ios-select-hidden" tabindex="-1" aria-hidden="true">
                   <option value="auto">自动按 URL 识别</option>
                   <option value="feishu">飞书 / Lark</option>
                   <option value="dingtalk">钉钉机器人</option>
@@ -439,7 +457,7 @@
                   <option value="serverchan">Server酱</option>
                   <option value="generic">通用 JSON</option>
                 </select>
-              </label>
+              </div>
               <label class="field"><span>Telegram Chat ID (可选)</span><input type="text" id="setTgChatId" placeholder="仅 TG 需要" /></label>
             </div>
             <div class="field">
@@ -498,6 +516,7 @@
     </div>
   </div>
 
+  <div class="ios-menu-portal" id="iosMenuPortal" role="listbox" aria-hidden="true"></div>
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
   <script src="/app.js"></script>
 </body>
