@@ -23,6 +23,9 @@
     remainingBasis: "weekly",
     mixBasis: "baseline",
     selectedDay: "",
+    calOpen: false,
+    calYear: new Date().getFullYear(),
+    calMonth: new Date().getMonth(),
     settingsTab: "schedule",
     expandedLogs: new Set(),
     dashboard: null,
@@ -170,9 +173,96 @@
 
   function setSelectedDay(dayStr) {
     const next = String(dayStr || "").trim();
+    closeCalendarPopover();
     if (next === state.selectedDay) return;
     state.selectedDay = next;
     loadDashboard();
+  }
+
+  function renderCalendarPopover() {
+    const grid = $("calDaysGrid");
+    const titleEl = $("calMonthTitle");
+    if (!grid || !titleEl) return;
+    const year = state.calYear;
+    const month = state.calMonth;
+    titleEl.textContent = `${year}年 ${month + 1}月`;
+
+    const today = todayLocalIso();
+    const todayDate = new Date();
+    const nextBtn = $("calNextMonth");
+    if (nextBtn) {
+      nextBtn.disabled = year > todayDate.getFullYear() || (year === todayDate.getFullYear() && month >= todayDate.getMonth());
+    }
+    const clrBtn = $("calClearBtn");
+    if (clrBtn) clrBtn.disabled = !state.selectedDay;
+
+    const availSet = new Set(state.dashboard?.available_days || []);
+    const firstDow = (new Date(year, month, 1).getDay() + 6) % 7; // Monday = 0
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
+    const daysInPrev = new Date(year, month, 0).getDate();
+    const totalCells = Math.ceil((firstDow + daysInMonth) / 7) * 7;
+    const p = (n) => String(n).padStart(2, "0");
+
+    const cells = [];
+    for (let i = 0; i < totalCells; i++) {
+      let y = year, m = month, d = 1, outside = false;
+      if (i < firstDow) {
+        outside = true;
+        d = daysInPrev - firstDow + i + 1;
+        m = month - 1;
+        if (m < 0) { m = 11; y -= 1; }
+      } else if (i >= firstDow + daysInMonth) {
+        outside = true;
+        d = i - (firstDow + daysInMonth) + 1;
+        m = month + 1;
+        if (m > 11) { m = 0; y += 1; }
+      } else {
+        d = i - firstDow + 1;
+      }
+      const iso = `${y}-${p(m + 1)}-${p(d)}`;
+      const isFuture = iso > today;
+      const isToday = iso === today;
+      const isSel = iso === state.selectedDay;
+      const hasData = availSet.has(iso);
+      const cls = [
+        "cal-day",
+        outside ? "is-outside" : "",
+        isFuture ? "is-future" : (!hasData && !outside ? "is-empty-past" : ""),
+        isToday ? "is-today" : "",
+        isSel ? "is-selected" : "",
+        hasData ? "has-data" : "",
+      ].filter(Boolean).join(" ");
+      cells.push(`<button type="button" class="${cls}" data-day="${iso}" ${isFuture ? "disabled" : ""}>${d}</button>`);
+    }
+    grid.innerHTML = cells.join("");
+  }
+
+  function openCalendarPopover() {
+    const pop = $("iosCalendarPopover");
+    const trig = $("dayPickerTrigger");
+    if (!pop || !trig) return;
+    const baseStr = state.selectedDay || state.dashboard?.available_date_bounds?.max_day || todayLocalIso();
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(baseStr);
+    if (m) {
+      state.calYear = Number(m[1]);
+      state.calMonth = Number(m[2]) - 1;
+    }
+    const rect = trig.getBoundingClientRect();
+    const spaceAbove = rect.top;
+    const spaceBelow = window.innerHeight - rect.bottom;
+    pop.classList.toggle("is-below", spaceBelow >= 300 && spaceAbove < 300);
+    renderCalendarPopover();
+    pop.classList.remove("hidden");
+    trig.setAttribute("aria-expanded", "true");
+    state.calOpen = true;
+  }
+
+  function closeCalendarPopover() {
+    const pop = $("iosCalendarPopover");
+    const trig = $("dayPickerTrigger");
+    if (pop) pop.classList.add("hidden");
+    if (trig) trig.setAttribute("aria-expanded", "false");
+    state.calOpen = false;
   }
 
   function modelDotColor(name) {
@@ -226,13 +316,23 @@
     }, 3400);
   }
 
+  function accDisplayName(accountId) {
+    const acc = (state.dashboard?.accounts || []).find((a) => a.id === accountId);
+    return acc?.name || accountId;
+  }
+
   async function api(url, opts = {}) {
     const res = await fetch(url, {
       headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
       ...opts,
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (!res.ok) {
+      const err = new Error(data.error || `HTTP ${res.status}`);
+      err.busy = Boolean(data.busy) || res.status === 409;
+      err.status = res.status;
+      throw err;
+    }
     return data;
   }
 
@@ -261,7 +361,7 @@
 
   function renderAll(data) {
     renderHeader(data);
-    renderScopeChips(data.accounts || []);
+    renderScopeSelect(data.accounts || []);
     renderHeroPanel(data);
     renderLocalHostPanel(data.local_host || {}, data.accounts || []);
     renderPoolInsights(data.recommendation || {}, data.stagger_status || {}, data.settings || {}, data.accounts || []);
@@ -284,16 +384,19 @@
     $("globalCheckinToggle").checked = Boolean(data.settings?.global_checkin_enabled);
   }
 
-  function renderScopeChips(accounts) {
-    const isAll = state.selectedAccountIds.length === 0;
+  function renderScopeSelect(accounts) {
+    const sel = $("scopeSelect");
+    if (!sel) return;
     const enabledCount = accounts.filter((a) => a.enabled).length;
-    const pills = [
-      `<button class="scope-pill ${isAll ? "active" : ""}" data-scope="ALL">全部已启用 (${enabledCount})</button>`,
-      ...accounts.map((a) =>
-        `<button class="scope-pill ${state.selectedAccountIds.includes(a.id) ? "active" : ""}" data-scope="${escapeHtml(a.id)}">${escapeHtml(a.name)}</button>`
-      ),
-    ];
-    $("scopeChips").innerHTML = pills.join("");
+    const curVal = state.selectedAccountIds.length === 1 ? state.selectedAccountIds[0] : "ALL";
+    sel.innerHTML = [
+      `<option value="ALL" ${curVal === "ALL" ? "selected" : ""}>全部已启用 (${enabledCount})</option>`,
+      ...accounts.map((a) => {
+        const label = a.enabled ? a.name : `${a.name} (已停用)`;
+        return `<option value="${escapeHtml(a.id)}" ${curVal === a.id ? "selected" : ""}>${escapeHtml(label)}</option>`;
+      }),
+    ].join("");
+    $("scopeSelectPill")?.classList.toggle("is-filtered", curVal !== "ALL");
   }
 
   // ---- Hero Analytics Card ----
@@ -349,20 +452,21 @@
     $("remainingColHeader").textContent = isWeeklyRem ? `周池预计剩余 (${remPctStr})` : `5h 池预计剩余 (${remPctStr})`;
 
     const scopeAccs = (data.accounts || []).filter((a) => (data.scope_account_ids || []).includes(a.id));
-    const scopeLabel = state.selectedAccountIds.length === 1 && scopeAccs[0]
+    const scopeCount = Number(k.scope_account_count || scopeAccs.length || 0);
+    const scopeLabel = (state.selectedAccountIds.length === 1 || scopeCount <= 1) && scopeAccs[0]
       ? scopeAccs[0].name
-      : `全池 ${k.scope_account_count || scopeAccs.length} 号`;
+      : `${scopeCount} 个账号汇总`;
     const mixPct = useBaselineMix
       ? Number(k.baseline_mix?.cache_hit_rate_pct ?? k.cache_hit_rate_pct ?? 0).toFixed(1)
       : Number(k.cache_hit_rate_pct ?? 0).toFixed(1);
     const bLabelMap = {
       local_30d: `本机30天均线 ${mixPct}%`, local_all: `本机历史均线 ${mixPct}%`,
       self_30d: `本号30天均线 ${mixPct}%`, self_all: `本号历史均线 ${mixPct}%`,
-      pool_30d: `全池30天均线 ${mixPct}%`, pool_all: `全池历史均线 ${mixPct}%`, preset: `预设均线 ${mixPct}%`,
+      pool_30d: `30天均线 ${mixPct}%`, pool_all: `历史均线 ${mixPct}%`, preset: `预设均线 ${mixPct}%`,
     };
     $("capacityMixNote").textContent = useBaselineMix
-      ? `${scopeLabel} · 折算按${bLabelMap[k.baseline_mix?.source] || `均线 ${mixPct}%`}`
-      : `${scopeLabel} · 折算按当前窗口缓存 ${mixPct}%`;
+      ? `${scopeLabel} · 按${bLabelMap[k.baseline_mix?.source] || `均线 ${mixPct}%`}`
+      : `${scopeLabel} · 按当前窗口缓存 ${mixPct}%`;
 
     const rows = useBaselineMix ? (data.capacity_table_baseline || []) : (data.capacity_table || []);
     $("capacityTableBody").innerHTML = !rows.length
@@ -561,12 +665,13 @@
     const active5hCount = withSnap.filter((a) => a.gemini_5h_active).length;
     const remoteCount = enabled.filter((a) => a.has_remote_node).length;
 
+    const multiAcc = enabled.length > 1;
     $("fleetSummaryPills").innerHTML = `
-      <span class="summary-pill">快照 <strong>${withSnap.length}/${enabled.length}</strong></span>
-      <span class="summary-pill">周池汇总 <strong>${(totalWRem * 100).toFixed(0)}%</strong>/${enabled.length * 100}%</span>
-      <span class="summary-pill">5h 汇总 <strong>${(totalH5Rem * 100).toFixed(0)}%</strong>/${enabled.length * 100}%</span>
-      <span class="summary-pill">5h 运行 <strong>${active5hCount}/${enabled.length}</strong></span>
-      ${(remoteCount > 0 || enabled.length > 1) ? `<span class="summary-pill">独立节点 <strong>${remoteCount}/${enabled.length}</strong></span>` : ""}
+      ${multiAcc ? `<span class="summary-pill">快照 <strong>${withSnap.length}/${enabled.length}</strong></span>` : ""}
+      <span class="summary-pill">${multiAcc ? "周池汇总" : "周池"} <strong>${(totalWRem * 100).toFixed(0)}%</strong>${multiAcc ? `/${enabled.length * 100}%` : ""}</span>
+      <span class="summary-pill">${multiAcc ? "5h 汇总" : "5h 池"} <strong>${(totalH5Rem * 100).toFixed(0)}%</strong>${multiAcc ? `/${enabled.length * 100}%` : ""}</span>
+      ${multiAcc ? `<span class="summary-pill">5h 运行 <strong>${active5hCount}/${enabled.length}</strong></span>` : ""}
+      ${(remoteCount > 0 || multiAcc) ? `<span class="summary-pill">独立节点 <strong>${remoteCount}/${enabled.length}</strong></span>` : ""}
     `;
 
     const transportNames = {
@@ -592,7 +697,10 @@
       let dotClass = "dot-off";
       let statePill = `<span class="capsule capsule-muted">已停用</span>`;
       if (acc.enabled) {
-        if (isTransientErr) {
+        if (acc.last_sync_status === "syncing") {
+          dotClass = "dot-warn";
+          statePill = `<span class="capsule capsule-blue">同步中...</span>`;
+        } else if (isTransientErr) {
           dotClass = "dot-warn";
           statePill = `<span class="capsule capsule-orange">网络波动 · 重连中</span>`;
         } else if (hasErr) {
@@ -720,34 +828,34 @@
     const bounds = data.available_date_bounds || {};
     const today = todayLocalIso();
 
-    const dateInput = $("spendDateInput");
-    if (dateInput) {
-      dateInput.max = today;
-      dateInput.min = bounds.min_day || "";
-      dateInput.value = state.selectedDay || "";
-    }
     const dateLabel = $("spendDateLabel");
-    if (dateLabel) dateLabel.textContent = state.selectedDay || "选择日期";
+    if (dateLabel) dateLabel.textContent = state.selectedDay || "按日查看";
     $("dayPickerTrigger")?.classList.toggle("is-active", Boolean(state.selectedDay));
     $("clearDayBtn")?.classList.toggle("hidden", !state.selectedDay);
     const nextBtn = $("nextDayBtn");
     if (nextBtn) nextBtn.disabled = !state.selectedDay || state.selectedDay >= today;
     const prevBtn = $("prevDayBtn");
     if (prevBtn) prevBtn.disabled = Boolean(bounds.min_day && state.selectedDay && state.selectedDay <= bounds.min_day);
+    if (state.calOpen) renderCalendarPopover();
 
     const mix = detail ? (detail.billing_mix || {}) : (k.billing_mix || {});
     const sCache = Math.max(0, (mix.share_cache || 0) * 100);
     const sInput = Math.max(0, (mix.share_input || 0) * 100);
     const sOutput = Math.max(0, (mix.share_output || 0) * 100);
 
+    const rangeNames = {
+      current_5h: "当前 5h", current_cycle: "当前周", "24h": "近 24h",
+      "7d": "近 7 天", "30d": "近 30 天", all: "全部记录",
+    };
+    const rName = rangeNames[data.time_range] || "当前窗口";
     if (detail) {
       $("mixDetailSub").textContent = detail.turns > 0
         ? `${detail.day} · 消耗 ${fmtUsd(detail.cost_usd)} · ${Number(detail.turns).toLocaleString("en-US")} 轮${detail.cache_hit_rate_pct != null ? ` · 缓存命中 ${Number(detail.cache_hit_rate_pct).toFixed(1)}%` : ""}`
         : `${detail.day} · 当日暂无消耗记录`;
     } else {
       $("mixDetailSub").textContent = k.structure_measured
-        ? "实测缓存读取 / 新鲜输入 / 输出思考占比 · 点击柱条可按日查看"
-        : "当前窗口样本不足，下方结构参考近 14 天实测占比";
+        ? `${rName} · 点击柱条或日历查看单日明细`
+        : `${rName}样本不足，结构参考近 14 天实测`;
     }
 
     const segs = [
@@ -768,7 +876,7 @@
 
     const series = (detail && Array.isArray(detail.context_series) && detail.context_series.length)
       ? detail.context_series
-      : (data.daily_series || []);
+      : ((data.chart_daily_series && data.chart_daily_series.length) ? data.chart_daily_series : (data.daily_series || []));
     const chartEl = $("dailySpendChart");
     if (!series.length) {
       chartEl.innerHTML = `<div class="empty-cell">当前时间窗口暂无消耗日志</div>`;
@@ -1118,15 +1226,10 @@
   const closeSettingsModal = () => $("settingsModalBackdrop").classList.add("hidden");
 
   // ---- Delegated Container Events (Zero Listener Churn Across Refreshes) ----
-  $("scopeChips").addEventListener("click", (e) => {
-    const btn = e.target.closest(".scope-pill");
-    if (!btn) return;
-    if (btn.dataset.scope === "ALL") {
-      state.selectedAccountIds = [];
-      loadDashboard();
-    } else {
-      toggleAccountScope(btn.dataset.scope);
-    }
+  $("scopeSelect")?.addEventListener("change", (e) => {
+    const val = String(e.target.value || "ALL");
+    state.selectedAccountIds = val === "ALL" ? [] : [val];
+    loadDashboard();
   });
 
   $("poolInsightBar").addEventListener("click", (e) => {
@@ -1140,7 +1243,7 @@
     btn.disabled = true;
     try {
       await api("/api/local/bind", { method: "POST", body: JSON.stringify({ account_id: btn.dataset.id, commit_pending: true }) });
-      toast(`已将本机当前账号归属至 ${btn.dataset.id}`);
+      toast(`已将本机当前账号归属至 ${accDisplayName(btn.dataset.id)}`);
       await loadDashboard();
     } catch (err) {
       toast(`归属失败: ${err.message}`, "err");
@@ -1170,11 +1273,12 @@
     const bindBtn = e.target.closest(".acc-set-local-btn");
     if (bindBtn) {
       const id = bindBtn.dataset.id;
+      const name = accDisplayName(id);
       bindBtn.disabled = true;
       bindBtn.textContent = "绑定中...";
       try {
         await api("/api/local/bind", { method: "POST", body: JSON.stringify({ account_id: id, commit_pending: true, sync_now: true }) });
-        toast(`已将本机当前使用切换为 ${id} 并完成同步`);
+        toast(`已将本机当前使用切换为 ${name} 并完成同步`);
       } catch (err) {
         toast(`切换归属失败: ${err.message}`, "err");
       }
@@ -1185,13 +1289,15 @@
     const syncBtn = e.target.closest(".acc-sync-btn");
     if (syncBtn && !syncBtn.disabled) {
       const id = syncBtn.dataset.id;
+      const name = accDisplayName(id);
       syncBtn.disabled = true;
       syncBtn.textContent = "同步中...";
       try {
         const res = await api(`/api/accounts/${encodeURIComponent(id)}/sync`, { method: "POST" });
-        toast(`${id} 同步完成（新增 ${res.new_events || 0} 条日志）`);
+        toast(`${name} 同步完成（新增 ${res.new_events || 0} 条日志）`);
       } catch (err) {
-        toast(`${id} 同步失败: ${err.message}`, "err");
+        if (err.busy) toast(`${name}：${err.message}`, "info");
+        else toast(`${name} 同步失败: ${err.message}`, "err");
       }
       await loadDashboard();
       return;
@@ -1200,6 +1306,7 @@
     const chkBtn = e.target.closest(".acc-checkin-btn");
     if (chkBtn && !chkBtn.disabled) {
       const id = chkBtn.dataset.id;
+      const name = accDisplayName(id);
       chkBtn.disabled = true;
       chkBtn.textContent = "签到中...";
       try {
@@ -1207,9 +1314,10 @@
           method: "POST",
           body: JSON.stringify({ pool_group: "gemini", force: true }),
         });
-        toast(`${id} 签到成功 · 耗时 ${res.duration_sec}s · 新重置 ${fmtLocalTime(res.after_5h_reset)}`);
+        toast(`${name} 签到成功 · 耗时 ${res.duration_sec}s · 新重置 ${fmtLocalTime(res.after_5h_reset)}`);
       } catch (err) {
-        toast(`${id} 签到失败: ${err.message}`, "err");
+        if (err.busy) toast(`${name}：${err.message}`, "info");
+        else toast(`${name} 签到失败: ${err.message}`, "err");
       }
       await loadDashboard();
     }
@@ -1219,9 +1327,10 @@
     const chk = e.target.closest(".acc-auto-toggle");
     if (!chk) return;
     const id = chk.dataset.id;
+    const name = accDisplayName(id);
     try {
       await api(`/api/accounts/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify({ checkin_enabled: chk.checked }) });
-      toast(`${id} 自动签到已${chk.checked ? "开启" : "关闭"}`);
+      toast(`${name} 自动签到已${chk.checked ? "开启" : "关闭"}`);
       loadDashboard();
     } catch (err) {
       toast(err.message, "err");
@@ -1255,16 +1364,49 @@
     loadDashboard();
   });
 
-  $("dayPickerTrigger")?.addEventListener("click", () => {
-    const input = $("spendDateInput");
-    if (!input) return;
-    if (typeof input.showPicker === "function") {
-      try { input.showPicker(); } catch {}
-    }
+  $("dayPickerTrigger")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (state.calOpen) closeCalendarPopover();
+    else openCalendarPopover();
   });
 
-  $("spendDateInput")?.addEventListener("change", (e) => {
-    setSelectedDay(e.target.value || "");
+  $("calPrevMonth")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.calMonth -= 1;
+    if (state.calMonth < 0) { state.calMonth = 11; state.calYear -= 1; }
+    renderCalendarPopover();
+  });
+
+  $("calNextMonth")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const todayDate = new Date();
+    if (state.calYear > todayDate.getFullYear() || (state.calYear === todayDate.getFullYear() && state.calMonth >= todayDate.getMonth())) return;
+    state.calMonth += 1;
+    if (state.calMonth > 11) { state.calMonth = 0; state.calYear += 1; }
+    renderCalendarPopover();
+  });
+
+  $("calDaysGrid")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const btn = e.target.closest(".cal-day");
+    if (!btn || btn.disabled || !btn.dataset.day) return;
+    setSelectedDay(btn.dataset.day);
+  });
+
+  $("calTodayBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setSelectedDay(todayLocalIso());
+  });
+
+  $("calClearBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setSelectedDay("");
+  });
+
+  $("iosCalendarPopover")?.addEventListener("click", (e) => e.stopPropagation());
+
+  document.addEventListener("click", () => {
+    if (state.calOpen) closeCalendarPopover();
   });
 
   $("prevDayBtn")?.addEventListener("click", () => {
@@ -1364,7 +1506,7 @@
     if (!e.target.value) return;
     try {
       await api("/api/local/bind", { method: "POST", body: JSON.stringify({ account_id: e.target.value, commit_pending: true }) });
-      toast(`已将本机当前账号归属至 ${e.target.value}`);
+      toast(`已将本机当前账号归属至 ${accDisplayName(e.target.value)}`);
     } catch (err) {
       toast(`切换归属失败: ${err.message}`, "err");
     }
@@ -1379,9 +1521,10 @@
       const res = await api("/api/local/sync", { method: "POST" });
       if (res.switch_suspected) toast("检测到本机可能已切号，请确认当前归属账号", "err");
       else if (res.auto_switched) toast(`自动识别切号：${res.reason}`);
-      else toast(`本机同步完成（归属 ${res.account_id}，新增 ${res.new_events || 0} 条日志）`);
+      else toast(`本机同步完成（归属 ${accDisplayName(res.account_id)}，新增 ${res.new_events || 0} 条日志）`);
     } catch (err) {
-      toast(`本机同步失败: ${err.message}`, "err");
+      if (err.busy) toast(err.message, "info");
+      else toast(`本机同步失败: ${err.message}`, "err");
     } finally {
       btn.disabled = false;
       btn.textContent = "同步本机";
@@ -1397,7 +1540,8 @@
       const res = await api("/api/local/checkin", { method: "POST", body: JSON.stringify({ pool_group: "gemini", force: true }) });
       toast(`本机账号签到成功 · 耗时 ${res.duration_sec}s · 新重置 ${fmtLocalTime(res.after_5h_reset)}`);
     } catch (err) {
-      toast(`本机签到失败: ${err.message}`, "err");
+      if (err.busy) toast(err.message, "info");
+      else toast(`本机签到失败: ${err.message}`, "err");
     } finally {
       btn.disabled = false;
       btn.textContent = "本机立即签到";
@@ -1416,6 +1560,7 @@
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if (state.calOpen) closeCalendarPopover();
       if (!$("accountModalBackdrop").classList.contains("hidden")) closeAccountModal();
       if (!$("settingsModalBackdrop").classList.contains("hidden")) closeSettingsModal();
       return;

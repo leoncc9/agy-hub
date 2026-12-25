@@ -1748,10 +1748,12 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
             ],
         )
 
-        # 1. Selecting a date outside the current 7d window still returns exact day_detail + context_series!
-        d_old = compute_dashboard_analytics(self.db, time_range="7d", detail_day=day_old)
+        # 1. Selecting a past date returns exact day_detail, available_days, and chart_daily_series never collapses to 1 bar under 24h
+        d_old = compute_dashboard_analytics(self.db, time_range="24h", detail_day=day_old)
         self.assertEqual(d_old["available_date_bounds"]["min_day"], day_old)
         self.assertEqual(d_old["available_date_bounds"]["max_day"], day_yest)
+        self.assertEqual(d_old["available_days"], [day_old, day_yest])
+        self.assertEqual([r["day"] for r in d_old["chart_daily_series"]], [day_old, day_yest])
         dd = d_old["day_detail"]
         self.assertIsNotNone(dd)
         self.assertEqual(dd["day"], day_old)
@@ -1759,10 +1761,8 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
         self.assertAlmostEqual(dd["cost_usd"], 12.34, places=2)
         self.assertAlmostEqual(dd["cache_hit_rate_pct"], 90.0, places=1)
         self.assertEqual([m["model_family"] for m in dd["model_breakdown"]], ["gemini-4-neon"])
-        self.assertIsNotNone(dd["context_series"])
-        self.assertTrue(any(r["day"] == day_old for r in dd["context_series"]))
 
-        # 2. Selecting a date inside the 7d window keeps context_series=None (uses daily_series directly)
+        # 2. Selecting a date inside the 7d window keeps context_series=None (uses chart_daily_series directly)
         d_yest = compute_dashboard_analytics(self.db, time_range="7d", detail_day=day_yest)
         self.assertEqual(d_yest["day_detail"]["turns"], 1)
         self.assertAlmostEqual(d_yest["day_detail"]["cost_usd"], 3.21, places=2)
@@ -1851,6 +1851,23 @@ class TestHttpServerEndpoints(unittest.TestCase):
         code, dash_day = self._req("/api/dashboard?range=7d&day=2026-12-13")
         self.assertEqual(code, 200)
         self.assertEqual(dash_day["day_detail"]["day"], "2026-12-13")
+
+        # Concurrent sync lock returns HTTP 409 with busy=True and Chinese message
+        # (pro-2 is currently active locally -> _local_lock; pro-1 -> per-account lock)
+        for lock_obj, endpoint in (
+            (self.ctx.scheduler._local_lock, "/api/accounts/pro-2/sync"),
+            (self.ctx.scheduler._get_lock("pro-1"), "/api/accounts/pro-1/sync"),
+        ):
+            lock_obj.acquire()
+            try:
+                with self.assertRaises(urllib.error.HTTPError) as cm_busy:
+                    self._req(endpoint, method="POST")
+                self.assertEqual(cm_busy.exception.code, 409)
+                busy_body = json.loads(cm_busy.exception.read().decode("utf-8"))
+                self.assertTrue(busy_body["busy"])
+                self.assertIn("正在同步", busy_body["error"])
+            finally:
+                lock_obj.release()
         code, bak = self._req("/api/export/backup")
         self.assertEqual(code, 200)
         self.assertEqual(bak["version"], 2)

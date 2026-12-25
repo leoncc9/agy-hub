@@ -279,7 +279,7 @@ class HubScheduler:
     def sync_local_host(self, include_transcripts: bool = True) -> dict[str, Any]:
         """Poll this PC's official `agy usage --json`, detect account switches, and route transcripts cleanly."""
         if not self._local_lock.acquire(blocking=False):
-            return {"ok": False, "error": "Local host sync already in progress"}
+            return {"ok": False, "busy": True, "error": "本机正在同步中，请稍候"}
 
         try:
             self._last_local_poll_mono = time.monotonic()
@@ -353,6 +353,7 @@ class HubScheduler:
                 saved_snap = self.db.record_quota_snapshot(target_id, snap)
                 health = self.db.update_account_sync_status(target_id, "ok", "", sync_at=saved_snap["captured_at"])
                 self._handle_health_transition(target_id, health)
+                self._last_poll_mono[target_id] = time.monotonic()
                 if include_transcripts:
                     events = scan_local_transcripts(brain_dir, pricing_rules=pricing_rules)
                     new_events = self.db.insert_local_usage_events(events, fallback_account_id=target_id)
@@ -669,7 +670,7 @@ class HubScheduler:
 
         lock = self._get_lock(account_id)
         if not lock.acquire(blocking=False):
-            return {"ok": False, "error": "Account sync/check-in already in progress"}
+            return {"ok": False, "busy": True, "error": "该节点正在同步或签到中，请稍候"}
 
         try:
             self._last_poll_mono[account_id] = time.monotonic()
@@ -771,7 +772,7 @@ class HubScheduler:
 
         lock = self._get_lock(account_id)
         if not lock.acquire(blocking=False):
-            return {"ok": False, "error": "Account operation already in progress"}
+            return {"ok": False, "busy": True, "error": "该节点正在执行同步或签到，请稍候"}
 
         started_at = utc_now_iso()
         self._last_checkin_attempt_mono[f"{account_id}:{pool_group}"] = time.monotonic()

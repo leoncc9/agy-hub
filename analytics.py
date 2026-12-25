@@ -792,21 +792,42 @@ def compute_dashboard_analytics(
         tuple(ev_params),
     )
 
-    # Available local date bounds across the selected account scope & pool (for calendar min/max)
+    # Available local dates across the selected account scope & pool (for calendar dots & min/max)
     ph_scope = _placeholders(len(scoped_ids))
-    bounds_row = db.query_rows(
+    avail_day_rows = db.query_rows(
         f"""
-        SELECT MIN(date(ts, 'localtime')) AS min_day,
-               MAX(date(ts, 'localtime')) AS max_day
+        SELECT DISTINCT date(ts, 'localtime') AS day
         FROM usage_events
         WHERE account_id IN ({ph_scope}) AND pool_group = ?
+        ORDER BY day ASC
         """,
         tuple([*scoped_ids, pool_group]),
-    )[0]
+    )
+    available_days = [str(r["day"]) for r in avail_day_rows if r.get("day")]
     available_date_bounds = {
-        "min_day": str(bounds_row["min_day"] or ""),
-        "max_day": str(bounds_row["max_day"] or ""),
+        "min_day": available_days[0] if available_days else "",
+        "max_day": available_days[-1] if available_days else "",
     }
+
+    # Keep the daily trend chart rich (>=7 recent days) even when top time_range is a short window (24h/current_5h/current_cycle)
+    chart_daily_series = daily_rows
+    if len(daily_rows) < 7 and available_days:
+        recent_start_day = available_days[-14] if len(available_days) >= 14 else available_days[0]
+        rs_bounds = _local_day_utc_bounds(recent_start_day)
+        if rs_bounds:
+            chart_daily_series = db.query_rows(
+                f"""
+                SELECT date(ts, 'localtime') AS day,
+                       COUNT(*) AS turns,
+                       COALESCE(SUM(input_tokens + cache_read_tokens + output_tokens), 0) AS total_tokens,
+                       COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+                FROM usage_events
+                WHERE account_id IN ({ph_scope}) AND pool_group = ? AND ts >= ?
+                GROUP BY date(ts, 'localtime')
+                ORDER BY day ASC
+                """,
+                tuple([*scoped_ids, pool_group, rs_bounds[0]]),
+            )
 
     # Optional single-day drill-down (independent of top time_range so any historical date can be inspected)
     day_detail: dict[str, Any] | None = None
@@ -851,10 +872,10 @@ def compute_dashboard_analytics(
             tuple(day_params),
         )
 
-        # If selected date is outside the current window's chart bars, provide a 14-day context series around it
-        daily_day_set = {str(r.get("day") or "") for r in daily_rows}
+        # If selected date is not inside the visible last-14 bars, provide a 14-day context series containing it
+        visible_day_set = {str(r.get("day") or "") for r in chart_daily_series[-14:]}
         context_series: list[dict[str, Any]] | None = None
-        if day_str not in daily_day_set:
+        if day_str not in visible_day_set:
             sel_dt = datetime(int(day_str[0:4]), int(day_str[5:7]), int(day_str[8:10]))
             today_local = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
             ctx_end_dt = min(today_local, sel_dt + timedelta(days=3))
@@ -1223,7 +1244,9 @@ def compute_dashboard_analytics(
         "capacity_table": table_models,
         "capacity_table_baseline": table_models_baseline,
         "daily_series": daily_rows,
+        "chart_daily_series": chart_daily_series,
         "model_breakdown": model_rows,
+        "available_days": available_days,
         "available_date_bounds": available_date_bounds,
         "day_detail": day_detail,
         "accounts": enriched_accounts,

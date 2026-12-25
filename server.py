@@ -323,7 +323,7 @@ def make_handler(ctx: HubContext):
 
                 if path == "/api/local/sync":
                     res = ctx.scheduler.sync_local_host(include_transcripts=True)
-                    self._send_json(res, status=200 if res.get("ok") else 400)
+                    self._send_json(res, status=200 if res.get("ok") else (409 if res.get("busy") else 400))
                     return
 
                 if path == "/api/local/bind":
@@ -357,7 +357,7 @@ def make_handler(ctx: HubContext):
                     res = ctx.scheduler.checkin_account(
                         aid, trigger_type="manual", pool_group=pool_group, force=force
                     )
-                    self._send_json(res, status=200 if res.get("ok") else 400)
+                    self._send_json(res, status=200 if res.get("ok") else (409 if res.get("busy") else 400))
                     return
 
                 if path == "/api/local/identity":
@@ -419,7 +419,7 @@ def make_handler(ctx: HubContext):
                     acc_id, action = parts[2], parts[3]
                     if action == "sync":
                         res = ctx.scheduler.sync_account(acc_id, include_transcripts=True)
-                        self._send_json(res, status=200 if res.get("ok") else 400)
+                        self._send_json(res, status=200 if res.get("ok") else (409 if res.get("busy") else 400))
                         return
                     if action == "checkin":
                         pool_group = str(body.get("pool_group", "gemini"))
@@ -427,7 +427,7 @@ def make_handler(ctx: HubContext):
                         res = ctx.scheduler.checkin_account(
                             acc_id, trigger_type="manual", pool_group=pool_group, force=force
                         )
-                        self._send_json(res, status=200 if res.get("ok") else 400)
+                        self._send_json(res, status=200 if res.get("ok") else (409 if res.get("busy") else 400))
                         return
                     if action == "test":
                         acc = ctx.db.get_account(acc_id)

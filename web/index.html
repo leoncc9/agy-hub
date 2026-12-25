@@ -75,9 +75,13 @@
   </header>
 
   <main class="app-shell">
-    <!-- Filter Strip: Account Scope Pills + Apple UISegmentedControls -->
+    <!-- Filter Strip: Account Scope Dropdown + Apple UISegmentedControls -->
     <section class="filter-bar" aria-label="统计范围与时间筛选">
-      <div class="scope-row" id="scopeChips"></div>
+      <label class="ios-select-pill scope-select-pill" id="scopeSelectPill" title="按单个账号或全部已启用账号筛选统计看板">
+        <span class="select-prefix">范围</span>
+        <select id="scopeSelect" class="inline-select" aria-label="统计范围"></select>
+        <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+      </label>
       <div class="filter-segments">
         <div class="seg-control" id="poolChips" role="tablist" aria-label="模型池">
           <button class="seg-btn active" data-pool="gemini" role="tab" aria-selected="true">Gemini</button>
@@ -238,16 +242,38 @@
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
               </button>
               <div class="day-picker-wrap">
-                <button type="button" class="day-picker-pill" id="dayPickerTrigger" title="按日期查看当日消耗与计费结构">
+                <button type="button" class="day-picker-pill" id="dayPickerTrigger" aria-haspopup="dialog" aria-expanded="false" title="按日期查看当日消耗与计费结构">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="3"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
-                  <span class="day-picker-label" id="spendDateLabel">选择日期</span>
+                  <span class="day-picker-label" id="spendDateLabel">按日查看</span>
                 </button>
-                <input type="date" id="spendDateInput" class="day-picker-native" tabindex="-1" aria-label="选择日期" />
+                <div class="cal-popover hidden" id="iosCalendarPopover" role="dialog" aria-label="选择日期">
+                  <div class="cal-head">
+                    <span class="cal-month-title" id="calMonthTitle">2026年 12月</span>
+                    <div class="cal-nav">
+                      <button type="button" class="cal-nav-btn" id="calPrevMonth" aria-label="上个月">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+                      </button>
+                      <button type="button" class="cal-nav-btn" id="calNextMonth" aria-label="下个月">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="cal-weekdays" aria-hidden="true">
+                    <span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span>
+                  </div>
+                  <div class="cal-grid" id="calDaysGrid"></div>
+                  <div class="cal-foot">
+                    <button type="button" class="cal-foot-btn is-muted" id="calClearBtn">返回窗口</button>
+                    <button type="button" class="cal-foot-btn is-accent" id="calTodayBtn">今天</button>
+                  </div>
+                </div>
               </div>
               <button type="button" class="day-step-btn" id="nextDayBtn" title="后一天" aria-label="后一天">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
               </button>
-              <button type="button" class="pill-btn pill-ghost pill-sm day-clear-btn hidden" id="clearDayBtn" title="返回当前窗口全部日期">全部</button>
+              <button type="button" class="day-step-btn day-clear-icon hidden" id="clearDayBtn" title="退出单日查看，返回当前窗口" aria-label="退出单日查看">
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+              </button>
             </div>
           </div>
           <p class="panel-sub" id="mixDetailSub">实测缓存读取 / 新鲜输入 / 输出思考占比</p>
