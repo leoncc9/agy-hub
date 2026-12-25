@@ -413,6 +413,12 @@ def _build_remote_wrapper(transport: str, cfg: dict[str, Any], remote_bash_cmd: 
             "BatchMode=yes",
             "-o",
             "ConnectTimeout=15",
+            "-o",
+            "ConnectionAttempts=2",
+            "-o",
+            "ServerAliveInterval=10",
+            "-o",
+            "ServerAliveCountMax=3",
             "-p",
             port,
         ]
@@ -496,9 +502,39 @@ _TRANSIENT_NET_MARKERS = (
     "tls handshake timeout",
     "i/o timeout",
     "temporary failure in name resolution",
+    "connection timed out",
+    "operation timed out",
+    "ssh_dispatch_run_fatal",
+    "kex_exchange_identification",
+    "connection closed by",
+    "client_loop: send disconnect",
+    "network is unreachable",
+    "host is unreachable",
     "502 bad gateway",
     "503 service unavailable",
     "504 gateway timeout",
+)
+
+_HARD_SYNC_ERROR_MARKERS = (
+    "was revoked",
+    "http 401",
+    "http 403",
+    "permission denied",
+    "user location is not supported",
+    "location_not_eligible",
+    "not installed",
+    "requires ",
+    "host key verification failed",
+)
+
+_SOFT_SYNC_ERROR_MARKERS = (
+    "执行超时",
+    "please sign in",
+    "authentication required",
+    "proxyconnect",
+    "error connecting to proxy",
+    "could not resolve hostname",
+    "no route to host",
 )
 
 
@@ -535,6 +571,18 @@ def _is_transient_network_error(raw_err: str) -> bool:
     if "please sign in" in low or "authentication required" in low:
         return False
     return any(m in low for m in _TRANSIENT_NET_MARKERS)
+
+
+def is_transient_sync_error(raw_err: str) -> bool:
+    """Return True for transient network / SSH / post-wake proxy errors that usually self-heal."""
+    low = _clean_cli_error_text(raw_err).lower()
+    if not low or low.startswith("check-in:"):
+        return False
+    if any(m in low for m in _HARD_SYNC_ERROR_MARKERS):
+        return False
+    return any(m in low for m in _TRANSIENT_NET_MARKERS) or any(
+        m in low for m in _SOFT_SYNC_ERROR_MARKERS
+    )
 
 
 def _is_proxy_bridge_error(raw_err: str) -> bool:
@@ -785,18 +833,23 @@ def trigger_account_checkin(
         )
         cmd = _build_remote_wrapper(transport, cfg, remote_cmd)
         proc = _run_subprocess(cmd, timeout=timeout + 20)
-        if proc.returncode != 0 and transport == "wsl" and proxy_prefix:
+        if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or "").strip()
-            distro = (cfg.get("wsl_distro") or "").strip()
-            if _is_proxy_bridge_error(err) or not is_wsl_proxy_bridge_alive(distro):
-                invalidate_wsl_proxy_bridge(distro)
-                proxy_prefix = _wsl_proxy_env_prefix(cfg)
-                remote_cmd = (
-                    f"{proxy_prefix}{_linux_agy_prefix(agy_bin)} -p {shlex.quote(prompt)} "
-                    f"--model {shlex.quote(model)} --disable-slash-commands "
-                    f"--output-format json --print-timeout {int(timeout)}s"
-                )
-                cmd = _build_remote_wrapper(transport, cfg, remote_cmd)
+            if transport == "wsl" and proxy_prefix:
+                distro = (cfg.get("wsl_distro") or "").strip()
+                if _is_proxy_bridge_error(err) or not is_wsl_proxy_bridge_alive(distro):
+                    invalidate_wsl_proxy_bridge(distro)
+                    proxy_prefix = _wsl_proxy_env_prefix(cfg)
+                    remote_cmd = (
+                        f"{proxy_prefix}{_linux_agy_prefix(agy_bin)} -p {shlex.quote(prompt)} "
+                        f"--model {shlex.quote(model)} --disable-slash-commands "
+                        f"--output-format json --print-timeout {int(timeout)}s"
+                    )
+                    cmd = _build_remote_wrapper(transport, cfg, remote_cmd)
+                    proc = _run_subprocess(cmd, timeout=timeout + 20)
+            elif transport == "ssh" and proc.returncode == 255 and _is_transient_network_error(err):
+                # OpenSSH exit code 255 guarantees transport failed before remote agy ran; safe to retry once
+                time.sleep(1.5)
                 proc = _run_subprocess(cmd, timeout=timeout + 20)
 
     duration = round(time.monotonic() - t0, 2)

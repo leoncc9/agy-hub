@@ -563,11 +563,15 @@
         const canOp = Boolean(acc.can_operate_now);
         const needsCheckin = acc.enabled && snap && !g5Cd.active;
         const hasErr = acc.last_sync_status === "error" && acc.last_sync_error;
+        const isTransientErr = hasErr && acc.sync_error_severity === "transient";
 
         let dotClass = "dot-off";
         let statePill = `<span class="acc-state-pill state-off">已停用</span>`;
         if (acc.enabled) {
-          if (hasErr) {
+          if (isTransientErr) {
+            dotClass = "dot-warn";
+            statePill = `<span class="acc-state-pill state-warn">网络波动 · 重连中</span>`;
+          } else if (hasErr) {
             dotClass = "dot-err";
             statePill = `<span class="acc-state-pill state-err">同步异常</span>`;
           } else if (isLocal) {
@@ -642,7 +646,7 @@
               <span>窗口消耗: ${rangeCost} (${rangeTurns} 轮)</span>
             </div>
 
-            ${hasErr ? `<div class="acc-error-banner">${escapeHtml(maskEmailsInText(acc.last_sync_error))}</div>` : ""}
+            ${hasErr ? `<div class="acc-error-banner ${isTransientErr ? "is-warn" : ""}">${isTransientErr ? "单次网络抖动（下轮将自动重连）：" : ""}${escapeHtml(maskEmailsInText(acc.last_sync_error))}</div>` : ""}
 
             <div class="acc-actions">
               <label class="mini-switch ${!acc.enabled ? "is-disabled" : ""}">

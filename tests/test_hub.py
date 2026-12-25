@@ -1551,6 +1551,113 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
         )[0]["s"]
         self.assertAlmostEqual(healed_sum, 1.24, places=3)
 
+    def test_ssh_transient_retry_and_soft_error_severity(self) -> None:
+        """SSH wrapper includes keepalive & ConnectionAttempts; transient SSH timeouts auto-retry once
+        on usage and rc=255 check-in (never double-firing rc=1); analytics softens 1st transient error."""
+        import subprocess
+        from unittest.mock import patch
+        import collectors as col
+
+        # 1. Keepalive & connection attempts flags present
+        ssh_cmd = _build_remote_wrapper("ssh", {"ssh_host": "203.0.113.10", "ssh_user": "root"}, "agy usage --json")
+        self.assertIn("ConnectionAttempts=2", ssh_cmd)
+        self.assertIn("ServerAliveInterval=10", ssh_cmd)
+        self.assertIn("ServerAliveCountMax=3", ssh_cmd)
+
+        # 2. fetch_account_usage retries once on ssh_dispatch_run_fatal timeout and succeeds
+        ssh_acc = {
+            "id": "pro-2",
+            "name": "SSH Node",
+            "transport": "ssh",
+            "transport_config": {"ssh_host": "203.0.113.10", "ssh_user": "root"},
+        }
+        usage_ok_json = json.dumps(
+            {
+                "status": "SUCCESS",
+                "command": {
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini Models",
+                                "buckets": [
+                                    {"id": "gemini-weekly", "remaining_fraction": 0.9, "reset_time": "2026-12-30T00:00:00Z"},
+                                    {"id": "gemini-5h", "remaining_fraction": 0.8, "reset_time": "2026-12-25T10:00:00Z"},
+                                ],
+                            }
+                        ]
+                    }
+                },
+            }
+        )
+        calls = []
+
+        def fake_usage_run(cmd, timeout=60):
+            calls.append(cmd)
+            if len(calls) == 1:
+                return subprocess.CompletedProcess(
+                    cmd, 255, "", "ssh_dispatch_run_fatal: Connection to 203.0.113.10 port 22: Connection timed out"
+                )
+            return subprocess.CompletedProcess(cmd, 0, usage_ok_json, "")
+
+        with patch.object(col, "_run_subprocess", side_effect=fake_usage_run), patch.object(col.time, "sleep"):
+            snap = col.fetch_account_usage(ssh_acc)
+        self.assertEqual(len(calls), 2)
+        self.assertAlmostEqual(snap["gemini_weekly_rem"], 0.9, places=3)
+
+        # 3. trigger_account_checkin retries on rc=255 transport drop, but NEVER retries on rc=1 remote agy error
+        checkin_ok_json = json.dumps({"status": "SUCCESS", "response": "OK", "usage": {"input_tokens": 100, "output_tokens": 5}})
+        c_calls = []
+
+        def fake_checkin_255(cmd, timeout=90):
+            c_calls.append(cmd)
+            if len(c_calls) == 1:
+                return subprocess.CompletedProcess(cmd, 255, "", "ssh_dispatch_run_fatal: Connection timed out")
+            return subprocess.CompletedProcess(cmd, 0, checkin_ok_json, "")
+
+        with patch.object(col, "_run_subprocess", side_effect=fake_checkin_255), patch.object(col.time, "sleep"):
+            cres = col.trigger_account_checkin(ssh_acc)
+        self.assertEqual(len(c_calls), 2)
+        self.assertEqual(cres["status"], "success")
+
+        rc1_calls = []
+
+        def fake_checkin_rc1(cmd, timeout=90):
+            rc1_calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1, "", "error: connection timed out while streaming")
+
+        with patch.object(col, "_run_subprocess", side_effect=fake_checkin_rc1), patch.object(col.time, "sleep"):
+            with self.assertRaises(RuntimeError):
+                col.trigger_account_checkin(ssh_acc)
+        self.assertEqual(len(rc1_calls), 1)
+
+        # 4. Analytics sync_error_severity: 1st transient -> "transient"; 2nd -> "error"; 1st hard -> "error"
+        self.db.upsert_account({"id": "pro-2", "name": "SSH Node", "transport": "ssh", "enabled": True})
+        self.db.record_account_failure(
+            "pro-2", "agy usage failed (ssh): ssh_dispatch_run_fatal: Connection to 203.0.113.10 port 22: Connection timed out"
+        )
+        d1 = compute_dashboard_analytics(self.db, time_range="7d")
+        a1 = next(a for a in d1["accounts"] if a["id"] == "pro-2")
+        self.assertEqual(a1["sync_error_severity"], "transient")
+
+        self.db.record_account_failure(
+            "pro-2", "agy usage failed (ssh): ssh_dispatch_run_fatal: Connection to 203.0.113.10 port 22: Connection timed out"
+        )
+        d2 = compute_dashboard_analytics(self.db, time_range="7d")
+        a2 = next(a for a in d2["accounts"] if a["id"] == "pro-2")
+        self.assertEqual(a2["sync_error_severity"], "error")
+
+        self.db.update_account_sync_status("pro-2", "ok", "")
+        self.db.record_account_failure("pro-2", "agy usage failed (instabox): ib: HTTP 401: API key was revoked")
+        d3 = compute_dashboard_analytics(self.db, time_range="7d")
+        a3 = next(a for a in d3["accounts"] if a["id"] == "pro-2")
+        self.assertEqual(a3["sync_error_severity"], "error")
+
+        self.db.update_account_sync_status("pro-2", "ok", "")
+        self.db.record_account_failure("pro-2", "check-in: agy check-in failed: User location is not supported")
+        d4 = compute_dashboard_analytics(self.db, time_range="7d")
+        a4 = next(a for a in d4["accounts"] if a["id"] == "pro-2")
+        self.assertEqual(a4["sync_error_severity"], "error")
+
 
 class TestHttpServerEndpoints(unittest.TestCase):
     def setUp(self) -> None:

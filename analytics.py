@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from collectors import is_transient_sync_error
 from db import Database, is_cycle_active, is_reset_active, parse_iso, utc_now_iso
 from pricing import DEFAULT_PRICING_RULES, get_rate_for_timestamp
 from scheduler import circular_5h_distance_min, is_in_quiet_hours
@@ -844,6 +845,14 @@ def compute_dashboard_analytics(
             )[0]
 
         last_log = db.get_last_checkin_log(aid, "gemini")
+        fail_streak = int(acc.get("consecutive_failures") or 0)
+        sync_err_text = str(acc.get("last_sync_error") or "")
+        sync_error_severity = "none"
+        if acc.get("last_sync_status") == "error" and sync_err_text:
+            if fail_streak <= 1 and is_transient_sync_error(sync_err_text):
+                sync_error_severity = "transient"
+            else:
+                sync_error_severity = "error"
         enriched_accounts.append(
             {
                 **acc,
@@ -855,6 +864,7 @@ def compute_dashboard_analytics(
                 "gemini_weekly_active": gw_active,
                 "checkin_state": checkin_state,
                 "next_checkin_at": next_checkin_at,
+                "sync_error_severity": sync_error_severity,
                 "range_stats": {
                     "turns": int(acc_ev["turns"] or 0),
                     "total_tokens": int(acc_ev["total_tokens"] or 0),
