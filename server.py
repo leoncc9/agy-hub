@@ -68,6 +68,7 @@ class HubContext:
         desktop_mode: bool = False,
         on_show_window: Callable[[], None] | None = None,
         on_window_ready: Callable[[], None] | None = None,
+        on_window_hidden: Callable[[], None] | None = None,
         on_theme_change: Callable[[str], None] | None = None,
         on_checkin_event: Callable[[dict[str, Any]], None] | None = None,
         on_alert_event: Callable[[dict[str, Any]], None] | None = None,
@@ -76,6 +77,7 @@ class HubContext:
         self.desktop_mode = desktop_mode
         self.on_show_window = on_show_window
         self.on_window_ready = on_window_ready
+        self.on_window_hidden = on_window_hidden
         self.on_theme_change = on_theme_change
         self.on_alert_event = on_alert_event
         self.scheduler = HubScheduler(
@@ -305,6 +307,12 @@ def make_handler(ctx: HubContext):
                 if path == "/api/window/ready":
                     if ctx.on_window_ready:
                         ctx.on_window_ready()
+                    self._send_json({"ok": True, "desktop_mode": ctx.desktop_mode})
+                    return
+
+                if path == "/api/window/hidden":
+                    if ctx.on_window_hidden:
+                        ctx.on_window_hidden()
                     self._send_json({"ok": True, "desktop_mode": ctx.desktop_mode})
                     return
 

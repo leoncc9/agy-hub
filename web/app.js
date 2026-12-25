@@ -211,6 +211,7 @@
         : '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
       if (animate) triggerIconMorph(icon);
     }
+    try { window.pywebview?.api?.on_theme?.(next); } catch {}
     fetch("/api/window/theme", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -663,8 +664,11 @@
     syncSegThumb("remainingBasisToggle", animate);
   }
 
+  let _lastDashboardLoadAt = 0;
+
   // ---- Dashboard Fetch & Render Pipeline ----
   async function loadDashboard() {
+    _lastDashboardLoadAt = Date.now();
     const qs = new URLSearchParams({ range: state.timeRange, pool: state.poolGroup });
     if (state.selectedAccountIds.length > 0) qs.set("accounts", state.selectedAccountIds.join(","));
     if (state.selectedDay) qs.set("day", state.selectedDay);
@@ -1466,12 +1470,16 @@
     }).join("");
   }
 
-  // ---- Live 1s Countdown Ticker ----
-  setInterval(() => {
+  // ---- Live 1s Countdown Ticker (Paused While Hidden; Skip Unchanged DOM Writes) ----
+  function tickCountdowns() {
+    if (document.hidden) return;
     document.querySelectorAll("[data-countdown-iso]").forEach((el) => {
-      if (el.dataset.countdownIso) el.textContent = fmtCountdown(el.dataset.countdownIso).text;
+      if (!el.dataset.countdownIso) return;
+      const next = fmtCountdown(el.dataset.countdownIso).text;
+      if (el.textContent !== next) el.textContent = next;
     });
-  }, 1000);
+  }
+  setInterval(tickCountdowns, 1000);
 
   // ---- Account Config Sheet ----
   function renderTransportFields(transport, cfg = {}) {
@@ -2241,7 +2249,12 @@
   function notifyDesktopWindowReady() {
     if (_firstPaintNotified) return;
     _firstPaintNotified = true;
+    const callPyReady = () => {
+      try { window.pywebview?.api?.on_ready?.(); } catch {}
+    };
     const sendReady = () => {
+      callPyReady();
+      window.addEventListener("pywebviewready", callPyReady, { once: true });
       fetch("/api/window/ready", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
     };
     if (typeof requestAnimationFrame === "function") {
@@ -2252,5 +2265,13 @@
   }
 
   Promise.resolve(loadDashboard()).finally(notifyDesktopWindowReady);
-  setInterval(loadDashboard, 30000);
+  setInterval(() => {
+    if (!document.hidden) loadDashboard();
+  }, 30000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      tickCountdowns();
+      if (Date.now() - _lastDashboardLoadAt > 10000) loadDashboard();
+    }
+  });
 })();

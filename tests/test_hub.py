@@ -1899,6 +1899,37 @@ class TestHttpServerEndpoints(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(push_res["new_events"], 1)
 
+        # Split-process daemon IPC: /api/window/hidden callback
+        hidden_calls: list[bool] = []
+        self.ctx.on_window_hidden = lambda: hidden_calls.append(True)
+        code, hid_res = self._req("/api/window/hidden", method="POST", body={})
+        self.assertEqual(code, 200)
+        self.assertTrue(hid_res["ok"])
+        self.assertEqual(hidden_calls, [True])
+
+    def test_lightweight_daemon_isolation_and_zero_idle_gpu_bloat(self) -> None:
+        """Guard against re-introducing top-level WebView2/.NET imports or infinite navbar CSS animations."""
+        import subprocess
+
+        probe = (
+            "import sys, desktop_app; "
+            "heavy = [m for m in ('webview', 'clr', 'pythonnet') if m in sys.modules]; "
+            "print(','.join(heavy))"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        self.assertEqual(res.stdout.strip(), "", f"Daemon must never import WebView2/.NET: {res.stdout!r}")
+
+        css_text = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
+        self.assertNotIn("pulseDot", css_text)
+        self.assertNotIn("will-change:", css_text)
+
 
 if __name__ == "__main__":
     unittest.main()

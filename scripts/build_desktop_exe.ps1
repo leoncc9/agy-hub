@@ -32,13 +32,26 @@ Write-Host "[3/4] Packaging AntigravityProHub.exe (WebView2 + System Tray)..." -
     --add-data "web;web" `
     --add-data "assets;assets" `
     --hidden-import "pystray._win32" `
-    --hidden-import "PIL._tkinter_finder" `
     --hidden-import "clr" `
     --hidden-import "webview.platforms.winforms" `
     --hidden-import "webview.platforms.edgechromium" `
     --collect-all "webview" `
     --collect-submodules "pystray" `
+    --exclude-module "cffi._shimmed_dist_utils" `
+    --exclude-module "cffi.recompiler" `
+    --exclude-module "cffi.setuptools_ext" `
+    --exclude-module "setuptools" `
+    --exclude-module "pkg_resources" `
+    --exclude-module "_distutils_hack" `
+    --exclude-module "tkinter" `
+    --exclude-module "_tkinter" `
+    --exclude-module "unittest" `
+    --exclude-module "pydoc" `
+    --exclude-module "test" `
     desktop_app.py
+if ($LASTEXITCODE -ne 0) {
+    throw "PyInstaller exited with code $LASTEXITCODE"
+}
 
 $ExePath = Join-Path $ProjectDir "dist\AntigravityProHub\AntigravityProHub.exe"
 if (-not (Test-Path $ExePath)) {
