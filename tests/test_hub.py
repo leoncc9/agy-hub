@@ -1325,6 +1325,125 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
         self.assertAlmostEqual(cards_p1["pro-1"]["cost_usd"], 8.26, places=2)
         self.assertAlmostEqual(cards_p1["pro-3"]["cost_usd"], 112.27, places=2)
 
+    def test_ssh_wrapper_hardening_and_baseline_exclusion(self) -> None:
+        """SSH transport supports strict known_hosts, run_as privilege drop, and remote_home;
+        exclude_from_local_baseline keeps non-coding SSH/bot nodes out of local 3d hit rate while summing quota."""
+        # 1. Default SSH wrapper preserves accept-new fallback
+        cmd_plain = _build_remote_wrapper(
+            "ssh",
+            {"ssh_host": "203.0.113.10", "ssh_port": 2222, "ssh_user": "ubuntu"},
+            "agy usage --json",
+        )
+        self.assertIn("StrictHostKeyChecking=accept-new", cmd_plain)
+        self.assertNotIn("runuser", cmd_plain[-1])
+        self.assertIn("ubuntu@203.0.113.10", cmd_plain)
+
+        # 2. Hardened SSH with strict known_hosts (incl. space), ssh_run_as & remote_home
+        cmd_hard = _build_remote_wrapper(
+            "ssh",
+            {
+                "ssh_host": "203.0.113.10",
+                "ssh_port": 22,
+                "ssh_user": "root",
+                "ssh_key": "/tmp/test_key",
+                "ssh_known_hosts": "/tmp/my hosts/known_hosts",
+                "ssh_run_as": "botuser",
+                "remote_home": "/data/home",
+            },
+            "/data/home/.local/bin/agy usage --json",
+        )
+        self.assertIn("StrictHostKeyChecking=yes", cmd_hard)
+        self.assertNotIn("StrictHostKeyChecking=accept-new", cmd_hard)
+        self.assertTrue(any('UserKnownHostsFile="/tmp/my hosts/known_hosts"' in arg for arg in cmd_hard))
+        self.assertIn("-i", cmd_hard)
+        self.assertIn("runuser -u botuser -- bash -lc", cmd_hard[-1])
+        self.assertIn("sudo -n -u botuser -- bash -lc", cmd_hard[-1])
+        self.assertIn("export HOME=/data/home;", cmd_hard[-1])
+
+        # 3. ssh_run_as == ssh_user avoids redundant runuser wrapper
+        cmd_same = _build_remote_wrapper(
+            "ssh",
+            {"ssh_host": "203.0.113.10", "ssh_user": "botuser", "ssh_run_as": "botuser", "remote_home": "/data/home"},
+            "agy usage --json",
+        )
+        self.assertNotIn("runuser", cmd_same[-1])
+        self.assertIn("export HOME=/data/home;", cmd_same[-1])
+
+        # 4. Analytics: SSH bot with exclude_from_local_baseline=True adds quota but does NOT dilute local_3d hit rate
+        self.db.upsert_account(
+            {
+                "id": "pro-2",
+                "name": "SSH Bot",
+                "transport": "ssh",
+                "transport_config": {"ssh_host": "203.0.113.10", "exclude_from_local_baseline": True},
+                "enabled": True,
+                "checkin_enabled": False,
+            }
+        )
+        now = datetime.now(timezone.utc)
+        t_now = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        t_1h = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        w_rst = (now + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        h5_rst = (now + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.db.record_quota_snapshot(
+            "pro-1",
+            {"captured_at": t_now, "gemini_weekly_rem": 0.60, "gemini_weekly_reset": w_rst, "gemini_5h_rem": 0.80, "gemini_5h_reset": h5_rst},
+        )
+        self.db.record_quota_snapshot(
+            "pro-2",
+            {"captured_at": t_now, "gemini_weekly_rem": 0.90, "gemini_weekly_reset": w_rst, "gemini_5h_rem": 1.00, "gemini_5h_reset": h5_rst},
+        )
+        # pro-1 (local coding): 95% cache hit (50k fresh, 950k cache per turn x 10 = 10M tokens)
+        self.db.insert_usage_events(
+            "pro-1",
+            [
+                {
+                    "source_key": f"dev:{i}",
+                    "conversation_id": "dev",
+                    "ts": t_1h,
+                    "model": "gemini-4-neon",
+                    "model_family": "gemini-4-neon",
+                    "pool_group": "gemini",
+                    "input_tokens": 50_000,
+                    "cache_read_tokens": 950_000,
+                    "output_tokens": 5_000,
+                    "cost_usd": 0.37,
+                }
+                for i in range(10)
+            ],
+        )
+        # pro-2 (SSH bot): 60% cache hit (400k fresh, 600k cache per turn x 10 = 10M tokens)
+        self.db.insert_usage_events(
+            "pro-2",
+            [
+                {
+                    "source_key": f"bot:{i}",
+                    "conversation_id": "bot",
+                    "ts": t_1h,
+                    "model": "gemini-4-neon",
+                    "model_family": "gemini-4-neon",
+                    "pool_group": "gemini",
+                    "input_tokens": 400_000,
+                    "cache_read_tokens": 600_000,
+                    "output_tokens": 5_000,
+                    "cost_usd": 1.37,
+                }
+                for i in range(10)
+            ],
+        )
+
+        # ALL pool: quota sum = 0.60 + 0.90 = 1.50, while baseline_mix stays strictly local_3d = 95.0%
+        d_all = compute_dashboard_analytics(self.db, account_ids=None, time_range="7d")
+        self.assertEqual(d_all["kpis"]["baseline_mix"]["source"], "local_3d")
+        self.assertAlmostEqual(d_all["kpis"]["baseline_mix"]["cache_hit_rate_pct"], 95.0, places=1)
+        self.assertAlmostEqual(d_all["kpis"]["scope_weekly_rem_sum"], 1.50, places=2)
+        self.assertAlmostEqual(d_all["kpis"]["scope_h5_rem_sum"], 1.80, places=2)
+
+        # Single view on pro-2 (SSH bot): baseline_mix uses its own self_3d = 60.0%
+        d_bot = compute_dashboard_analytics(self.db, account_ids=["pro-2"], time_range="7d")
+        self.assertEqual(d_bot["kpis"]["baseline_mix"]["source"], "self_3d")
+        self.assertAlmostEqual(d_bot["kpis"]["baseline_mix"]["cache_hit_rate_pct"], 60.0, places=1)
+
 
 class TestHttpServerEndpoints(unittest.TestCase):
     def setUp(self) -> None:

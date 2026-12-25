@@ -323,6 +323,10 @@
             <input type="checkbox" id="accCheckin3pEnabled" />
             <span>同时补签 Claude/GPT 3P 池</span>
           </label>
+          <label class="check-item" title="开启后此节点仍计入全池总剩余额度，但对话日志不参与「本机3天均线」缓存命中率折算（适合机器人或独立脚本节点）">
+            <input type="checkbox" id="accExcludeBaseline" />
+            <span>排除出本机3天均线（机器人 / 非开发节点）</span>
+          </label>
         </div>
 
         <div class="test-result hidden" id="testConnResult"></div>

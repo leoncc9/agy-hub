@@ -403,6 +403,9 @@ def _build_remote_wrapper(transport: str, cfg: dict[str, Any], remote_bash_cmd: 
         user = (cfg.get("ssh_user") or "").strip()
         port = str(cfg.get("ssh_port") or 22)
         key = (cfg.get("ssh_key") or "").strip()
+        known_hosts = (cfg.get("ssh_known_hosts") or "").strip()
+        run_as = (cfg.get("ssh_run_as") or "").strip()
+        remote_home = (cfg.get("remote_home") or "").strip()
         target = f"{user}@{host}" if user else host
         cmd = [
             "ssh",
@@ -410,14 +413,29 @@ def _build_remote_wrapper(transport: str, cfg: dict[str, Any], remote_bash_cmd: 
             "BatchMode=yes",
             "-o",
             "ConnectTimeout=15",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
             "-p",
             port,
         ]
+        if known_hosts:
+            kh_path = os.path.expanduser(known_hosts)
+            kh_opt = f'UserKnownHostsFile="{kh_path}"' if " " in kh_path else f"UserKnownHostsFile={kh_path}"
+            cmd += ["-o", kh_opt, "-o", "StrictHostKeyChecking=yes"]
+        else:
+            cmd += ["-o", "StrictHostKeyChecking=accept-new"]
         if key:
             cmd += ["-i", os.path.expanduser(key)]
-        cmd += [target, f"bash -lc {shlex.quote(remote_bash_cmd)}"]
+        inner_cmd = f"export HOME={shlex.quote(remote_home)}; {remote_bash_cmd}" if remote_home else remote_bash_cmd
+        if run_as and run_as != user:
+            q_user = shlex.quote(run_as)
+            q_inner = shlex.quote(inner_cmd)
+            remote_exec = (
+                f'if [ "$(id -u)" -eq 0 ]; then '
+                f"runuser -u {q_user} -- bash -lc {q_inner}; "
+                f"else sudo -n -u {q_user} -- bash -lc {q_inner}; fi"
+            )
+        else:
+            remote_exec = f"bash -lc {shlex.quote(inner_cmd)}"
+        cmd += [target, remote_exec]
         return cmd
 
     if transport == "docker":

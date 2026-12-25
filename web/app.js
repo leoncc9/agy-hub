@@ -936,13 +936,21 @@
         <div class="form-row three-col">
           <label class="field"><span>SSH 主机 / IP</span><input id="cfgSshHost" value="${escapeHtml(cfg.ssh_host || "")}" placeholder="1.2.3.4" /></label>
           <label class="field"><span>端口</span><input id="cfgSshPort" type="number" value="${escapeHtml(cfg.ssh_port || 22)}" /></label>
-          <label class="field"><span>用户名</span><input id="cfgSshUser" value="${escapeHtml(cfg.ssh_user || "root")}" /></label>
+          <label class="field"><span>SSH 登录用户</span><input id="cfgSshUser" value="${escapeHtml(cfg.ssh_user || "root")}" /></label>
         </div>
         <div class="form-row two-col">
           <label class="field"><span>私钥路径 (可选)</span><input id="cfgSshKey" value="${escapeHtml(cfg.ssh_key || "")}" placeholder="~/.ssh/id_ed25519" /></label>
-          <label class="field"><span>远端 agy 路径</span><input id="cfgAgyBin" value="${escapeHtml(cfg.agy_bin || "agy")}" /></label>
+          <label class="field"><span>known_hosts 路径 (可选，填写则严格校验)</span><input id="cfgSshKnownHosts" value="${escapeHtml(cfg.ssh_known_hosts || "")}" placeholder="~/.ssh/known_hosts" /></label>
         </div>
-        <div class="transport-tip">通过免密 SSH 远端执行官方 <code>agy usage --json</code> 与 <code>agy -p</code>，VPS 上无需常驻守护进程。</div>
+        <div class="form-row two-col">
+          <label class="field"><span>远端降权执行用户 (可选)</span><input id="cfgSshRunAs" value="${escapeHtml(cfg.ssh_run_as || "")}" placeholder="例如 botuser（留空则同登录用户）" /></label>
+          <label class="field"><span>远端 HOME (可选)</span><input id="cfgRemoteHome" value="${escapeHtml(cfg.remote_home || "")}" placeholder="例如 /data/home" /></label>
+        </div>
+        <div class="form-row two-col">
+          <label class="field"><span>远端 agy 路径</span><input id="cfgAgyBin" value="${escapeHtml(cfg.agy_bin || "agy")}" /></label>
+          <label class="field"><span>远端 brain 日志目录</span><input id="cfgBrainDir" value="${escapeHtml(cfg.brain_dir || "~/.gemini/antigravity/brain")}" /></label>
+        </div>
+        <div class="transport-tip">通过免密 SSH 远端只读采集官方 <code>agy usage --json</code> 与日志；填写「降权用户」后以 <code>runuser</code>/<code>sudo -n</code> 隔离权限执行，不污染目标用户目录属主。</div>
       `;
     } else if (transport === "docker") {
       box.innerHTML = `
@@ -974,11 +982,18 @@
 
   function collectTransportConfig(transport) {
     const val = (id, fb = "") => (document.getElementById(id)?.value ?? fb).trim();
+    const excludeBaseline = Boolean(document.getElementById("accExcludeBaseline")?.checked);
+    const withBaselineFlag = (obj) => {
+      if (excludeBaseline || transport === "instabox") {
+        obj.exclude_from_local_baseline = excludeBaseline;
+      }
+      return obj;
+    };
     if (transport === "local_only" || transport === "local") {
-      return {};
+      return withBaselineFlag({});
     }
     if (transport === "instabox") {
-      return {
+      return withBaselineFlag({
         box_name: val("cfgIbBox", ""),
         wsl_distro: val("cfgWslDistro", "Ubuntu-24.04"),
         wsl_user: val("cfgWslUser", ""),
@@ -986,41 +1001,48 @@
         remote_home: val("cfgRemoteHome", "/data/home"),
         agy_bin: val("cfgAgyBin", "/data/home/.local/bin/agy"),
         brain_dir: val("cfgBrainDir", "/data/home/.gemini/antigravity/brain"),
-      };
+      });
     }
     if (transport === "wsl") {
-      return {
+      return withBaselineFlag({
         wsl_distro: val("cfgWslDistro", "Ubuntu-24.04"),
         wsl_user: val("cfgWslUser"),
         agy_bin: val("cfgAgyBin", "agy"),
         brain_dir: val("cfgBrainDir", "~/.gemini/antigravity/brain"),
-      };
+      });
     }
     if (transport === "ssh") {
-      return {
+      const cfg = {
         ssh_host: val("cfgSshHost"),
         ssh_port: Number(val("cfgSshPort", "22")) || 22,
         ssh_user: val("cfgSshUser", "root"),
         ssh_key: val("cfgSshKey"),
         agy_bin: val("cfgAgyBin", "agy"),
-        brain_dir: "~/.gemini/antigravity/brain",
+        brain_dir: val("cfgBrainDir", "~/.gemini/antigravity/brain"),
       };
+      const kh = val("cfgSshKnownHosts");
+      const runAs = val("cfgSshRunAs");
+      const rHome = val("cfgRemoteHome");
+      if (kh) cfg.ssh_known_hosts = kh;
+      if (runAs) cfg.ssh_run_as = runAs;
+      if (rHome) cfg.remote_home = rHome;
+      return withBaselineFlag(cfg);
     }
     if (transport === "docker") {
-      return {
+      return withBaselineFlag({
         docker_container: val("cfgDockerContainer"),
         docker_user: val("cfgDockerUser"),
         agy_bin: "agy",
         brain_dir: "~/.gemini/antigravity/brain",
-      };
+      });
     }
     if (transport === "http_pull") {
-      return {
+      return withBaselineFlag({
         agent_url: val("cfgAgentUrl"),
         agent_token: val("cfgAgentToken"),
-      };
+      });
     }
-    return {};
+    return withBaselineFlag({});
   }
 
   function openAccountModal(acc = null) {
@@ -1034,6 +1056,11 @@
     document.getElementById("accEnabled").checked = acc ? Boolean(acc.enabled) : true;
     document.getElementById("accCheckinEnabled").checked = acc ? Boolean(acc.checkin_enabled) : true;
     document.getElementById("accCheckin3pEnabled").checked = acc ? Boolean(acc.checkin_3p_enabled) : false;
+    const accCfg = acc?.transport_config || {};
+    const excludeBaseline = accCfg.exclude_from_local_baseline !== undefined
+      ? Boolean(accCfg.exclude_from_local_baseline)
+      : (acc?.transport === "instabox");
+    document.getElementById("accExcludeBaseline").checked = excludeBaseline;
 
     const delBtn = document.getElementById("deleteAccountBtn");
     delBtn.classList.toggle("hidden", !acc);
@@ -1251,6 +1278,9 @@
 
   document.getElementById("accTransport").addEventListener("change", (e) => {
     renderTransportFields(e.target.value, {});
+    if (!state.editingAccountId && e.target.value === "instabox") {
+      document.getElementById("accExcludeBaseline").checked = true;
+    }
   });
 
   document.getElementById("testConnBtn").addEventListener("click", async (e) => {

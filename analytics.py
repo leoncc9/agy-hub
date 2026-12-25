@@ -30,6 +30,15 @@ DEFAULT_BILLING_MIX = {
 }
 
 
+def _is_excluded_from_local_baseline(acc: dict[str, Any]) -> bool:
+    """Return True for remote bot / non-coding accounts that contribute quota
+    to pool totals without diluting the local/WSL 3-day coding cache-hit baseline."""
+    cfg = acc.get("transport_config") or {}
+    if "exclude_from_local_baseline" in cfg and cfg["exclude_from_local_baseline"] is not None:
+        return bool(cfg["exclude_from_local_baseline"])
+    return acc.get("transport") == "instabox"
+
+
 def _placeholders(n: int) -> str:
     return ",".join(["?"] * n)
 
@@ -156,8 +165,16 @@ def compute_dashboard_analytics(
     # Require >= 5 turns and >= 500K tokens to treat window cache mix as representative
     # (prevents 1-2 cold check-in pings with 0% cache from distorting capacity estimates).
     recent_14d = (now - timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    scoped_is_instabox = all(a.get("transport") == "instabox" for a in scoped_accounts) if scoped_accounts else False
-    coding_ids = [a["id"] for a in all_accounts if a["enabled"] and a.get("transport") != "instabox"]
+    scoped_is_excluded_bot = (
+        all(_is_excluded_from_local_baseline(a) for a in scoped_accounts)
+        if scoped_accounts
+        else False
+    )
+    coding_ids = [
+        a["id"]
+        for a in all_accounts
+        if a["enabled"] and not _is_excluded_from_local_baseline(a)
+    ]
 
     def _query_mix(acc_list: list[str] | None, since_iso: str) -> tuple[int, int, int, int]:
         w_parts = ["pool_group = ?"]
@@ -197,8 +214,8 @@ def compute_dashboard_analytics(
         fb_source = "self_recent"
         if fb_tot < 500_000:
             fb_tot = 0
-        # Priority 3: Local/WSL coding accounts' recent 14d real turns (excludes instabox bot nodes)
-        if fb_tot == 0 and not scoped_is_instabox and coding_ids:
+        # Priority 3: Local/WSL coding accounts' recent 14d real turns (excludes remote bot/non-coding nodes)
+        if fb_tot == 0 and not scoped_is_excluded_bot and coding_ids:
             fb_in, fb_ca, fb_out, fb_tot = _query_mix(coding_ids, recent_14d)
             fb_source = "local_recent"
             if fb_tot < 500_000:
@@ -230,10 +247,10 @@ def compute_dashboard_analytics(
             structure_source = "preset"
             structure_tokens = 0
 
-    # Stable 3-day local coding baseline mix (excludes remote bot/instabox nodes from polluting local hit rate,
+    # Stable 3-day local coding baseline mix (excludes remote bot/non-coding nodes from polluting local hit rate,
     # while ALL enabled accounts still contribute their full remaining quota to scope_weekly_rem_sum/scope_h5_rem_sum).
     recent_3d = (now - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    if scoped_is_instabox:
+    if scoped_is_excluded_bot:
         b_in, b_ca, b_out, b_tot = _query_mix(scoped_ids, recent_3d)
         b_source = "self_3d"
         if b_tot < 500_000:
