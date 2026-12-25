@@ -1,4 +1,4 @@
-"""Antigravity Pro Hub — HTTP API & Web Dashboard Server."""
+"""AGY Hub — HTTP API & Web Dashboard Server."""
 
 from __future__ import annotations
 
@@ -86,7 +86,7 @@ class HubContext:
 
 
 STATUSLINE_HOOK_PY = r'''#!/usr/bin/env python3
-"""Official agy CLI statusLine reporter for Antigravity Pro Hub (read-only)."""
+"""Official agy CLI statusLine reporter for AGY Hub (read-only)."""
 import json, sys, urllib.request
 
 def main():
@@ -236,8 +236,13 @@ def make_handler(ctx: HubContext):
                     acc_ids = [x.strip() for x in acc_param.split(",") if x.strip()] or None
                     time_range = (qs.get("range", ["7d"])[0] or "7d").strip()
                     pool_group = (qs.get("pool", ["gemini"])[0] or "gemini").strip()
+                    detail_day = (qs.get("day", [""])[0] or "").strip() or None
                     payload = compute_dashboard_analytics(
-                        ctx.db, account_ids=acc_ids, time_range=time_range, pool_group=pool_group
+                        ctx.db,
+                        account_ids=acc_ids,
+                        time_range=time_range,
+                        pool_group=pool_group,
+                        detail_day=detail_day,
                     )
                     payload["scheduler"] = ctx.scheduler.status()
                     payload["recent_checkins"] = ctx.db.list_checkin_logs(limit=25)
@@ -269,7 +274,7 @@ def make_handler(ctx: HubContext):
                     stamp = utc_now_iso()[:10].replace("-", "")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.send_header("Content-Disposition", f'attachment; filename="agy-pro-hub-backup-{stamp}.json"')
+                    self.send_header("Content-Disposition", f'attachment; filename="agy-hub-backup-{stamp}.json"')
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
@@ -343,7 +348,7 @@ def make_handler(ctx: HubContext):
                     aid = lstate.get("active_account_id") or ""
                     if not aid or lstate.get("switch_suspected"):
                         self._send_json(
-                            {"ok": False, "error": "请先确认本机当前登录账号的归属槽位，再执行签到。"},
+                            {"ok": False, "error": "请先确认本机当前登录账号的归属，再执行签到。"},
                             status=400,
                         )
                         return
@@ -549,7 +554,7 @@ def run_server(host: str = "127.0.0.1", port: int = 8787, db_path: Path = DEFAUL
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Antigravity Pro Hub — 4-Account Quota, Analytics & 5h Check-in Daemon")
+    parser = argparse.ArgumentParser(description="AGY Hub — Quota Analytics & Smart 5h Check-in Daemon")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8787, help="HTTP port (default: 8787)")
     parser.add_argument("--db", default=str(DEFAULT_DB), help="SQLite database file path")

@@ -1,4 +1,4 @@
-"""SQLite storage layer for Antigravity Pro Hub."""
+"""SQLite storage layer for AGY Hub."""
 
 from __future__ import annotations
 

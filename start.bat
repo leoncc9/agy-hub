@@ -9,6 +9,6 @@ if exist ".venv\Scripts\pythonw.exe" (
     start "" ".venv\Scripts\pythonw.exe" desktop_app.py
     exit /b 0
 )
-echo [Antigravity Pro Hub] Starting web server fallback at http://127.0.0.1:8787 ...
+echo [AGY Hub] Starting web server fallback at http://127.0.0.1:8787 ...
 start "" http://127.0.0.1:8787
 python server.py --host 127.0.0.1 --port 8787

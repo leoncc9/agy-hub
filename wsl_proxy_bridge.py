@@ -1,6 +1,6 @@
 """Zero-firewall Windows System Proxy -> WSL2 NAT auto-bridge.
 
-In WSL2 NAT mode (the only mode compatible with TUN adapters like FlClash Tunnel without
+In WSL2 NAT mode (the only mode compatible with TUN adapters without
 HNS 0x8007054f collisions), WSL ignores Windows localhost proxies (e.g. 127.0.0.1:7897).
 When the user runs only Windows System Proxy (without TUN or Allow-LAN), WSL commands like
 `agy usage --json` cannot reach Google OAuth/API endpoints.
@@ -8,7 +8,7 @@ When the user runs only Windows System Proxy (without TUN or Allow-LAN), WSL com
 This module bridges Windows' live System Proxy directly into a WSL2 distro over a hidden
 `wsl.exe` stdin/stdout multiplexed pipe:
 - Zero Windows inbound listening ports -> zero Windows Firewall popups or Admin/UAC rules
-- Zero FlClash "Allow LAN" requirement -> proxy stays safely bound to 127.0.0.1
+- Zero "Allow LAN" requirement -> local proxy stays safely bound to 127.0.0.1
 - Zero console flashes -> runs on `WinSta0\\AgyHubSilent` with Job-Object cleanup
 - Zero effect when System Proxy is OFF -> WSL uses TUN / direct routing untouched
 - Dynamic proxy target -> automatically tracks port changes & proxy toggles live
@@ -243,7 +243,7 @@ def _parse_host_port(raw: str, default_scheme: str = "http") -> tuple[str, str, 
     elif scheme in ("socks4", "socks4a"):
         norm_scheme = "socks4a"
     elif scheme in ("http", "https"):
-        # Standard local proxy servers (Clash/FlClash/v2rayN/Mihomo) speak HTTP CONNECT
+        # Standard local proxy servers speak HTTP CONNECT
         norm_scheme = "http"
     else:
         return None

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone zero-dependency remote node agent for Antigravity Pro Hub.
+"""Standalone zero-dependency remote node agent for AGY Hub.
 
 Run on any VPS, WSL user, Docker container, or secondary machine where official `agy` is logged in:
 
@@ -334,7 +334,7 @@ def run_push_loop(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Antigravity Pro Hub Remote Node Agent")
+    p = argparse.ArgumentParser(description="AGY Hub Remote Node Agent")
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--serve", action="store_true", help="Run HTTP pull server mode")
     mode.add_argument("--push", action="store_true", help="Run HTTP push daemon mode")

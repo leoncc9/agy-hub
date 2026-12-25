@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AGY Hub · 智能额度与签到看板</title>
+  <title>AGY Hub</title>
   <link rel="icon" type="image/png" href="/app-icon.png" />
   <style>
     html,body{margin:0;background:#000000;color:#F5F5F7;color-scheme:dark;}
@@ -142,11 +142,11 @@
       <div class="capacity-header">
         <div class="capacity-title-wrap">
           <h2 class="card-subtitle">等效模型 Token 容量估算</h2>
-          <span class="capacity-note" id="capacityMixNote">按时序官网定价与本机 30 天均线缓存折算</span>
+          <span class="capacity-note" id="capacityMixNote">按官网定价与本机 30 天均线折算</span>
         </div>
         <div class="capacity-controls">
           <div class="seg-control seg-sm" id="mixBasisToggle">
-            <button class="seg-btn active" data-mix="baseline" title="额度汇总包含全部选中号；Token 折算按本机/WSL 开发号近 30 天均线（排除远程机器人节点，不拉低本机命中率）">本机30天均线</button>
+            <button class="seg-btn active" data-mix="baseline" title="按本机与 WSL 节点近 30 天缓存均值折算，总剩余额度仍包含全部选中账号">本机30天均线</button>
             <button class="seg-btn" data-mix="window" title="按当前选中窗口的瞬时缓存命中率折算">当前窗口</button>
           </div>
           <div class="seg-control seg-sm" id="remainingBasisToggle">
@@ -182,8 +182,8 @@
           <span class="capsule capsule-muted" id="localMatchPill">检测中...</span>
         </div>
         <div class="local-head-controls">
-          <label class="ios-select-pill" title="手动确认或切换本机当前登录对应账号池中的哪个槽位">
-            <span class="select-prefix">槽位</span>
+          <label class="ios-select-pill" title="切换本机当前登录对应的账号">
+            <span class="select-prefix">当前</span>
             <select id="localBindSelect" class="inline-select"></select>
             <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
           </label>
@@ -219,7 +219,7 @@
       <div class="card ops-panel">
         <div class="panel-head">
           <div>
-            <h2 class="panel-title">5h 智能签到流水</h2>
+            <h2 class="panel-title">5h 签到记录</h2>
             <p class="panel-sub">周期到期未激活时自动用低耗模型触发，点击长详情可展开</p>
           </div>
           <button class="pill-btn pill-ghost pill-sm" id="refreshLogsBtn">刷新</button>
@@ -230,11 +230,27 @@
       </div>
 
       <div class="card ops-panel">
-        <div class="panel-head">
-          <div>
-            <h2 class="panel-title">每日等效消耗与 Token 计费结构</h2>
-            <p class="panel-sub" id="mixDetailSub">实测缓存读取 / 新鲜输入 / 输出思考占比</p>
+        <div class="panel-head-stack">
+          <div class="panel-head-row">
+            <h2 class="panel-title">每日消耗与计费结构</h2>
+            <div class="day-picker-bar" id="dayPickerBar">
+              <button type="button" class="day-step-btn" id="prevDayBtn" title="前一天" aria-label="前一天">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+              </button>
+              <div class="day-picker-wrap">
+                <button type="button" class="day-picker-pill" id="dayPickerTrigger" title="按日期查看当日消耗与计费结构">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="3"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+                  <span class="day-picker-label" id="spendDateLabel">选择日期</span>
+                </button>
+                <input type="date" id="spendDateInput" class="day-picker-native" tabindex="-1" aria-label="选择日期" />
+              </div>
+              <button type="button" class="day-step-btn" id="nextDayBtn" title="后一天" aria-label="后一天">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+              </button>
+              <button type="button" class="pill-btn pill-ghost pill-sm day-clear-btn hidden" id="clearDayBtn" title="返回当前窗口全部日期">全部</button>
+            </div>
           </div>
+          <p class="panel-sub" id="mixDetailSub">实测缓存读取 / 新鲜输入 / 输出思考占比</p>
         </div>
         <div class="storage-block">
           <div class="storage-bar" id="billingMixBar"></div>
@@ -266,20 +282,20 @@
           <label class="field">
             <span>后台节点方式</span>
             <select id="accTransport">
-              <option value="local_only">仅本机切换（无独立后台节点，切到本机时更新）</option>
-              <option value="instabox">InstaBox (ib exec 远程工作机)</option>
-              <option value="wsl">WSL 多用户隔离（推荐单机 24/7 自动签到）</option>
-              <option value="ssh">SSH 远程 VPS / Linux 主机</option>
-              <option value="docker">Docker 容器隔离</option>
-              <option value="http_pull">HTTP Pull（连接远端 node_agent --serve）</option>
-              <option value="http_push">HTTP Push（远端 node_agent --push 主动上报）</option>
+              <option value="local_only">仅本机</option>
+              <option value="instabox">InstaBox 工作机</option>
+              <option value="wsl">WSL 多用户（推荐）</option>
+              <option value="ssh">SSH 远程主机</option>
+              <option value="docker">Docker 容器</option>
+              <option value="http_pull">HTTP Pull（拉取远端 Agent）</option>
+              <option value="http_push">HTTP Push（远端 Agent 上报）</option>
             </select>
           </label>
           <label class="field">
             <span>签到模型 (Gemini 池)</span>
             <select id="accCheckinModel">
-              <option value="gemini-4-hydrogen-low">gemini-4-hydrogen-low (最省额度推荐)</option>
-              <option value="gemini-helium-low">gemini-helium-low (同价高速推荐)</option>
+              <option value="gemini-4-hydrogen-low">gemini-4-hydrogen-low（默认）</option>
+              <option value="gemini-helium-low">gemini-helium-low</option>
               <option value="gemini-4-hydrogen-medium">gemini-4-hydrogen-medium</option>
               <option value="gemini-helium-medium">gemini-helium-medium</option>
               <option value="gemini-4-neon-low">gemini-4-neon-low</option>
@@ -295,15 +311,15 @@
             <span class="ios-switch"><input type="checkbox" id="accEnabled" checked /><span class="ios-switch-track"></span></span>
           </label>
           <label class="switch-row">
-            <span class="switch-row-copy"><span class="switch-row-title">启用 5h 自动补签 (Gemini 池)</span><span class="switch-row-sub">5h 周期到期或满血待激活时自动错峰触发</span></span>
+            <span class="switch-row-copy"><span class="switch-row-title">启用 5h 自动补签 (Gemini 池)</span><span class="switch-row-sub">5h 周期到期或未激活时自动错峰触发</span></span>
             <span class="ios-switch"><input type="checkbox" id="accCheckinEnabled" checked /><span class="ios-switch-track"></span></span>
           </label>
           <label class="switch-row">
             <span class="switch-row-copy"><span class="switch-row-title">同时补签 3P 池 (Claude / GPT)</span><span class="switch-row-sub">同步激活第三方模型的 5h 周期</span></span>
             <span class="ios-switch"><input type="checkbox" id="accCheckin3pEnabled" /><span class="ios-switch-track"></span></span>
           </label>
-          <label class="switch-row" title="开启后此节点仍计入全池总剩余额度，但对话日志不参与「本机30天均线」缓存命中率折算（适合机器人或独立脚本节点）">
-            <span class="switch-row-copy"><span class="switch-row-title">排除出本机30天均线（机器人 / 非开发节点）</span><span class="switch-row-sub">仍计入全池总剩余，但不稀释本机开发缓存命中率</span></span>
+          <label class="switch-row" title="开启后仍计入全池总剩余额度，但对话日志不参与本机 30 天缓存均线统计">
+            <span class="switch-row-copy"><span class="switch-row-title">不计入本机 30 天均线</span><span class="switch-row-sub">计入全池剩余额度，但不参与缓存命中率均值统计</span></span>
             <span class="ios-switch"><input type="checkbox" id="accExcludeBaseline" /><span class="ios-switch-track"></span></span>
           </label>
         </div>
@@ -342,29 +358,29 @@
       <form id="settingsForm" class="sheet-body">
         <!-- TAB 1: SCHEDULE & STAGGER -->
         <div class="settings-pane" data-pane="schedule">
-          <div class="group-caption">智能 5h 签到与防风控抖动</div>
+          <div class="group-caption">5h 签到与错峰策略</div>
           <div class="inset-group pane-fields">
             <div class="form-grid three-col">
               <label class="field"><span>巡检间隔 (秒)</span><input type="number" id="setPollInterval" min="30" max="3600" /></label>
-              <label class="field"><span>随机抖动下限 (秒)</span><input type="number" id="setJitterMin" min="0" max="1800" /></label>
-              <label class="field"><span>随机抖动上限 (秒)</span><input type="number" id="setJitterMax" min="0" max="3600" /></label>
+              <label class="field"><span>延迟下限 (秒)</span><input type="number" id="setJitterMin" min="0" max="1800" /></label>
+              <label class="field"><span>延迟上限 (秒)</span><input type="number" id="setJitterMax" min="0" max="3600" /></label>
             </div>
             <div class="form-grid three-col">
               <label class="field"><span>低周池停签保护 (%)</span><input type="number" id="setMinWeeklyPct" min="0" max="50" step="0.5" /></label>
               <label class="field"><span>错峰最小间距 (分钟)</span><input type="number" id="setStaggerGap" min="10" max="120" /></label>
-              <label class="field"><span>防抖冷却 (秒)</span><input type="number" id="setCooldown" min="60" max="14400" /></label>
+              <label class="field"><span>签到冷却 (秒)</span><input type="number" id="setCooldown" min="60" max="14400" /></label>
             </div>
           </div>
 
           <div class="inset-group switch-list">
             <label class="switch-row">
-              <span class="switch-row-copy"><span class="switch-row-title">开启多号自动错峰签到</span><span class="switch-row-sub">自动将各账号 5h 重置点错开，避免同秒齐发与全员同时撞墙</span></span>
+              <span class="switch-row-copy"><span class="switch-row-title">开启多号自动错峰签到</span><span class="switch-row-sub">错开各账号的 5h 重置时间，避免同时触发或集中耗尽</span></span>
               <span class="ios-switch"><input type="checkbox" id="setStaggerEnabled" /><span class="ios-switch-track"></span></span>
             </label>
           </div>
 
           <div class="inset-group pane-fields">
-            <label class="field"><span>随机极短签到 Prompt 池（每行一条，自动随机挑选）</span><textarea id="setPromptPool" rows="3" spellcheck="false"></textarea></label>
+            <label class="field"><span>签到提示词（每行一条，随机选取）</span><textarea id="setPromptPool" rows="3" spellcheck="false"></textarea></label>
           </div>
 
           <div class="group-caption">夜间静音时段 (Quiet Hours)</div>
@@ -439,14 +455,14 @@
             </div>
           </div>
 
-          <div class="group-caption">时序官网定价表 (JSON，保存后自动重算历史等效费用)</div>
+          <div class="group-caption">模型定价表 (JSON，保存后自动重算历史费用)</div>
           <div class="inset-group pane-fields">
             <label class="field"><textarea id="setPricingJson" rows="9" spellcheck="false"></textarea></label>
           </div>
         </div>
 
         <div class="sheet-foot">
-          <span class="muted-note">全部数据仅保存于本地 SQLite，不上传任何隐私</span>
+          <span class="muted-note"></span>
           <div class="foot-right">
             <button type="button" class="pill-btn pill-secondary" id="cancelSettingsBtn">取消</button>
             <button type="submit" class="pill-btn pill-primary">保存设置</button>

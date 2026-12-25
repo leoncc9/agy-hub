@@ -1,4 +1,4 @@
-"""Figure-1 analytics engine: pool equivalent value, deduction ratios, cache billing structure, and model capacity."""
+"""Quota analytics engine: pool equivalent value, deduction ratios, cache billing structure, and model capacity."""
 
 from __future__ import annotations
 
@@ -32,8 +32,8 @@ DEFAULT_BILLING_MIX = {
 
 
 def _is_excluded_from_local_baseline(acc: dict[str, Any]) -> bool:
-    """Return True for remote bot / non-coding accounts that contribute quota
-    to pool totals without diluting the local/WSL 3-day coding cache-hit baseline."""
+    """Return True for remote non-coding accounts that contribute quota
+    to pool totals without diluting the local/WSL 30-day coding cache-hit baseline."""
     cfg = acc.get("transport_config") or {}
     if "exclude_from_local_baseline" in cfg and cfg["exclude_from_local_baseline"] is not None:
         return bool(cfg["exclude_from_local_baseline"])
@@ -56,11 +56,30 @@ def _confidence_label(weekly_deduction: float, turns: int, mode: str) -> dict[st
     return {"level": "low", "label": "初测估算"}
 
 
+def _local_day_utc_bounds(day_str: str) -> tuple[str, str] | None:
+    """Convert a local calendar date `YYYY-MM-DD` into half-open UTC ISO bounds `[start, end)`."""
+    s = (day_str or "").strip()
+    if len(s) != 10:
+        return None
+    try:
+        y, m, d = int(s[0:4]), int(s[5:7]), int(s[8:10])
+        if s[4] != "-" or s[7] != "-":
+            return None
+        local_start = datetime(y, m, d, 0, 0, 0).astimezone()
+        local_end = (datetime(y, m, d, 0, 0, 0) + timedelta(days=1)).astimezone()
+    except (ValueError, OSError):
+        return None
+    start_utc = local_start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    end_utc = local_end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    return start_utc, end_utc
+
+
 def compute_dashboard_analytics(
     db: Database,
     account_ids: list[str] | None = None,
     time_range: str = "7d",
     pool_group: str = "gemini",
+    detail_day: str | None = None,
 ) -> dict[str, Any]:
     """Compute all KPI cards, equivalent model capacity table, account states, and trend series."""
     now = datetime.now(timezone.utc)
@@ -186,7 +205,7 @@ def compute_dashboard_analytics(
     total_tokens = in_tok + ca_tok + out_tok
     window_cost_usd = float(agg.get("cost_usd") or 0.0)
 
-    # ---- 2. Cache Hit Rate & Billing Structure (Window + Stable 3d/14d Local Coding Baseline) ----
+    # ---- 2. Cache Hit Rate & Billing Structure (Window + Stable 30d/14d Local Coding Baseline) ----
     # Require >= 5 turns and >= 500K tokens to treat window cache mix as representative
     # (prevents 1-2 cold check-in pings with 0% cache from distorting capacity estimates).
     recent_14d = (now - timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -685,7 +704,7 @@ def compute_dashboard_analytics(
             else:
                 scope_h5_rem_sum += max(0.0, min(1.0, float(snap[h5_rem_col])))
 
-    # ---- 5. Equivalent Model Token Capacity Table (Window Mix & Stable 14d Pool Baseline) ----
+    # ---- 5. Equivalent Model Token Capacity Table (Window Mix & Stable 30d Local Baseline) ----
     sorted_families = sorted(
         pricing_rules.items(), key=lambda kv: int(kv[1].get("order", 99))
     )
@@ -742,16 +761,16 @@ def compute_dashboard_analytics(
     table_models = _build_capacity_table(share_input, share_output, share_cache)
     table_models_baseline = _build_capacity_table(base_share_input, base_share_output, base_share_cache)
 
-    # ---- 6. Daily Spend & Model Breakdown for Charts ----
+    # ---- 6. Daily Spend & Model Breakdown for Charts (grouped by local calendar date) ----
     daily_rows = db.query_rows(
         f"""
-        SELECT substr(ts, 1, 10) AS day,
+        SELECT date(ts, 'localtime') AS day,
                COUNT(*) AS turns,
                COALESCE(SUM(input_tokens + cache_read_tokens + output_tokens), 0) AS total_tokens,
                COALESCE(SUM(cost_usd), 0.0) AS cost_usd
         FROM usage_events
         WHERE {ev_where}
-        GROUP BY substr(ts, 1, 10)
+        GROUP BY date(ts, 'localtime')
         ORDER BY day ASC
         """,
         tuple(ev_params),
@@ -772,6 +791,110 @@ def compute_dashboard_analytics(
         """,
         tuple(ev_params),
     )
+
+    # Available local date bounds across the selected account scope & pool (for calendar min/max)
+    ph_scope = _placeholders(len(scoped_ids))
+    bounds_row = db.query_rows(
+        f"""
+        SELECT MIN(date(ts, 'localtime')) AS min_day,
+               MAX(date(ts, 'localtime')) AS max_day
+        FROM usage_events
+        WHERE account_id IN ({ph_scope}) AND pool_group = ?
+        """,
+        tuple([*scoped_ids, pool_group]),
+    )[0]
+    available_date_bounds = {
+        "min_day": str(bounds_row["min_day"] or ""),
+        "max_day": str(bounds_row["max_day"] or ""),
+    }
+
+    # Optional single-day drill-down (independent of top time_range so any historical date can be inspected)
+    day_detail: dict[str, Any] | None = None
+    day_bounds = _local_day_utc_bounds(detail_day or "")
+    if detail_day and day_bounds is not None:
+        day_str = detail_day.strip()
+        d_start_utc, d_end_utc = day_bounds
+        day_params = [*scoped_ids, pool_group, d_start_utc, d_end_utc]
+        day_agg = db.query_rows(
+            f"""
+            SELECT COUNT(*) AS turns,
+                   COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                   COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                   COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                   COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+            FROM usage_events
+            WHERE account_id IN ({ph_scope}) AND pool_group = ? AND ts >= ? AND ts < ?
+            """,
+            tuple(day_params),
+        )[0]
+        d_turns = int(day_agg["turns"] or 0)
+        d_in = int(day_agg["input_tokens"] or 0)
+        d_ca = int(day_agg["cache_read_tokens"] or 0)
+        d_out = int(day_agg["output_tokens"] or 0)
+        d_tot = d_in + d_ca + d_out
+        d_cost = float(day_agg["cost_usd"] or 0.0)
+        d_hit = round((d_ca / (d_ca + d_in)) * 100.0, 1) if (d_ca + d_in) > 0 else None
+
+        day_models = db.query_rows(
+            f"""
+            SELECT model_family,
+                   COUNT(*) AS turns,
+                   COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                   COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                   COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                   COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+            FROM usage_events
+            WHERE account_id IN ({ph_scope}) AND pool_group = ? AND ts >= ? AND ts < ?
+            GROUP BY model_family
+            ORDER BY cost_usd DESC
+            """,
+            tuple(day_params),
+        )
+
+        # If selected date is outside the current window's chart bars, provide a 14-day context series around it
+        daily_day_set = {str(r.get("day") or "") for r in daily_rows}
+        context_series: list[dict[str, Any]] | None = None
+        if day_str not in daily_day_set:
+            sel_dt = datetime(int(day_str[0:4]), int(day_str[5:7]), int(day_str[8:10]))
+            today_local = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+            ctx_end_dt = min(today_local, sel_dt + timedelta(days=3))
+            ctx_start_dt = ctx_end_dt - timedelta(days=13)
+            if sel_dt < ctx_start_dt:
+                ctx_start_dt = sel_dt
+            c_start_b = _local_day_utc_bounds(ctx_start_dt.strftime("%Y-%m-%d"))
+            c_end_b = _local_day_utc_bounds(ctx_end_dt.strftime("%Y-%m-%d"))
+            if c_start_b and c_end_b:
+                context_series = db.query_rows(
+                    f"""
+                    SELECT date(ts, 'localtime') AS day,
+                           COUNT(*) AS turns,
+                           COALESCE(SUM(input_tokens + cache_read_tokens + output_tokens), 0) AS total_tokens,
+                           COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+                    FROM usage_events
+                    WHERE account_id IN ({ph_scope}) AND pool_group = ? AND ts >= ? AND ts < ?
+                    GROUP BY date(ts, 'localtime')
+                    ORDER BY day ASC
+                    """,
+                    tuple([*scoped_ids, pool_group, c_start_b[0], c_end_b[1]]),
+                )
+
+        day_detail = {
+            "day": day_str,
+            "turns": d_turns,
+            "total_tokens": d_tot,
+            "cost_usd": round(d_cost, 4),
+            "cache_hit_rate_pct": d_hit,
+            "billing_mix": {
+                "share_cache": round(d_ca / d_tot, 4) if d_tot > 0 else 0.0,
+                "share_input": round(d_in / d_tot, 4) if d_tot > 0 else 0.0,
+                "share_output": round(d_out / d_tot, 4) if d_tot > 0 else 0.0,
+                "input_tokens": d_in,
+                "cache_read_tokens": d_ca,
+                "output_tokens": d_out,
+            },
+            "model_breakdown": day_models,
+            "context_series": context_series,
+        }
 
     # ---- 7. Per-Account Enriched Pool Cards + Decoupled Local Host State ----
     local_state = db.get_local_host_state()
@@ -954,7 +1077,7 @@ def compute_dashboard_analytics(
         else:
             score += 18.0 * w_rem
             if w_rem >= 0.99:
-                reasons.append("满血待激活")
+                reasons.append("100% 未激活")
 
         if not reasons:
             reasons.append(f"5h {h5_rem*100:.0f}% · 周池 {w_rem*100:.0f}%")
@@ -1101,6 +1224,8 @@ def compute_dashboard_analytics(
         "capacity_table_baseline": table_models_baseline,
         "daily_series": daily_rows,
         "model_breakdown": model_rows,
+        "available_date_bounds": available_date_bounds,
+        "day_detail": day_detail,
         "accounts": enriched_accounts,
         "settings": {
             "global_checkin_enabled": bool(settings.get("global_checkin_enabled", True)),

@@ -1,4 +1,4 @@
-"""Windows Startup (HKCU Run) helper for Antigravity Pro Hub desktop app."""
+"""Windows Startup (HKCU Run) helper for AGY Hub desktop app."""
 
 from __future__ import annotations
 

@@ -83,7 +83,7 @@ Write-Host "`n=== Next step: Sign in each Pro account once ===" -ForegroundColor
 foreach ($u in $UserList) {
     Write-Host "  wsl -d $Distro -u $u -- /usr/local/bin/agy"
 }
-Write-Host "`nRecommended safe local settings in Antigravity Pro Hub:" -ForegroundColor Green
-Write-Host "  - Poll interval: 900s (15 min) so WSL stays idle most of the time"
-Write-Host "  - Quiet hours: 00:30 - 06:30 (matches human schedule)"
-Write-Host "  - Staggered auto check-in: ON (60 min min gap) + random jitter 30-180s"
+Write-Host "`nSuggested settings in AGY Hub:" -ForegroundColor Green
+Write-Host "  - Poll interval: 300-900s"
+Write-Host "  - Quiet hours: optional (e.g. 01:00 - 06:00)"
+Write-Host "  - Staggered 5h check-in: ON (60 min min gap)"

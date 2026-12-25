@@ -1,4 +1,4 @@
-"""Automated tests for Antigravity Pro Hub pricing, analytics parity, check-in logic, and HTTP API."""
+"""Automated tests for AGY Hub pricing, analytics, check-in logic, and HTTP API."""
 
 from __future__ import annotations
 
@@ -483,8 +483,8 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_figure1_math_parity(self) -> None:
-        """Verify exact Figure 1 math: weekly value, 5h value, ratio, weighted prices, capacities, and scope remaining."""
+    def test_pool_valuation_math_parity(self) -> None:
+        """Verify pool valuation math: weekly value, 5h value, ratio, weighted prices, capacities, and scope remaining."""
         now = datetime.now(timezone.utc)
         t0 = (now - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
         t1 = (now - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1040,7 +1040,7 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
         self.assertAlmostEqual(d_p3_guard["kpis"]["ratio_5h_to_weekly"], 4.0, places=1)
 
     def test_local_baseline_excludes_instabox_while_quota_includes_all(self) -> None:
-        """Verify local 3d cache baseline excludes instabox low-hit bot logs while ALL pool quotas remain summed."""
+        """Verify local 30d cache baseline excludes instabox low-hit bot logs while ALL pool quotas remain summed."""
         now = datetime.now(timezone.utc)
         ts = (now - timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
         w_rst = (now + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1327,7 +1327,7 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
 
     def test_ssh_wrapper_hardening_and_baseline_exclusion(self) -> None:
         """SSH transport supports strict known_hosts, run_as privilege drop, and remote_home;
-        exclude_from_local_baseline keeps non-coding SSH/bot nodes out of local 3d hit rate while summing quota."""
+        exclude_from_local_baseline keeps non-coding SSH/bot nodes out of local 30d hit rate while summing quota."""
         # 1. Default SSH wrapper preserves accept-new fallback
         cmd_plain = _build_remote_wrapper(
             "ssh",
@@ -1369,7 +1369,7 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
         self.assertNotIn("runuser", cmd_same[-1])
         self.assertIn("export HOME=/data/home;", cmd_same[-1])
 
-        # 4. Analytics: SSH bot with exclude_from_local_baseline=True adds quota but does NOT dilute local_3d hit rate
+        # 4. Analytics: SSH bot with exclude_from_local_baseline=True adds quota but does NOT dilute local_30d hit rate
         self.db.upsert_account(
             {
                 "id": "pro-2",
@@ -1667,7 +1667,7 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
 
         # pro-1: auto-checkin ON, active 5h reset in 4h40m (only 20m away from now+5h!)
         self.db.upsert_account({"id": "pro-1", "name": "Pro #1", "transport": "wsl", "enabled": True, "checkin_enabled": True})
-        # pro-2: QQ bot with checkin_enabled=False, active 5h reset in 4h45m (5m from pro-1!)
+        # pro-2: non-checkin remote node with checkin_enabled=False, active 5h reset in 4h45m (5m from pro-1!)
         self.db.upsert_account({"id": "pro-2", "name": "Bot", "transport": "ssh", "enabled": True, "checkin_enabled": False})
         # pro-3: auto-checkin ON, dormant (100% untouched) -> should be deferred by pro-1 (~40m wait)
         self.db.upsert_account({"id": "pro-3", "name": "Pro #3", "transport": "wsl", "enabled": True, "checkin_enabled": True})
@@ -1706,6 +1706,78 @@ class TestAnalyticsAndScheduler(unittest.TestCase):
         # Verify scheduler also ignores checkin_enabled=False when evaluating pro-3 vs pro-2 only
         self.db.upsert_account({"id": "pro-1", "name": "Pro #1", "transport": "wsl", "enabled": False, "checkin_enabled": True})
         self.assertFalse(self.sch._is_stagger_deferred("pro-3", now, {"stagger_enabled": True, "stagger_min_gap_min": 60}))
+
+    def test_daily_detail_date_selector_and_local_day_grouping(self) -> None:
+        """Selecting a specific local calendar date returns exact per-day mix, model breakdown,
+        available_date_bounds, and context_series when outside the active time_range."""
+        local_today = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0)
+        day_old = (local_today - timedelta(days=10)).strftime("%Y-%m-%d")
+        day_yest = (local_today - timedelta(days=1)).strftime("%Y-%m-%d")
+        day_empty = (local_today - timedelta(days=4)).strftime("%Y-%m-%d")
+
+        ts_old = (local_today - timedelta(days=10)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ts_yest = (local_today - timedelta(days=1)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        self.db.insert_usage_events(
+            "pro-1",
+            [
+                {
+                    "source_key": "dold:1",
+                    "conversation_id": "c-old",
+                    "ts": ts_old,
+                    "model": "gemini-4-neon",
+                    "model_family": "gemini-4-neon",
+                    "pool_group": "gemini",
+                    "input_tokens": 100_000,
+                    "cache_read_tokens": 900_000,
+                    "output_tokens": 10_000,
+                    "cost_usd": 12.34,
+                },
+                {
+                    "source_key": "dyest:1",
+                    "conversation_id": "c-yest",
+                    "ts": ts_yest,
+                    "model": "gemini-4-hydrogen",
+                    "model_family": "gemini-4-hydrogen",
+                    "pool_group": "gemini",
+                    "input_tokens": 200_000,
+                    "cache_read_tokens": 200_000,
+                    "output_tokens": 5_000,
+                    "cost_usd": 3.21,
+                },
+            ],
+        )
+
+        # 1. Selecting a date outside the current 7d window still returns exact day_detail + context_series!
+        d_old = compute_dashboard_analytics(self.db, time_range="7d", detail_day=day_old)
+        self.assertEqual(d_old["available_date_bounds"]["min_day"], day_old)
+        self.assertEqual(d_old["available_date_bounds"]["max_day"], day_yest)
+        dd = d_old["day_detail"]
+        self.assertIsNotNone(dd)
+        self.assertEqual(dd["day"], day_old)
+        self.assertEqual(dd["turns"], 1)
+        self.assertAlmostEqual(dd["cost_usd"], 12.34, places=2)
+        self.assertAlmostEqual(dd["cache_hit_rate_pct"], 90.0, places=1)
+        self.assertEqual([m["model_family"] for m in dd["model_breakdown"]], ["gemini-4-neon"])
+        self.assertIsNotNone(dd["context_series"])
+        self.assertTrue(any(r["day"] == day_old for r in dd["context_series"]))
+
+        # 2. Selecting a date inside the 7d window keeps context_series=None (uses daily_series directly)
+        d_yest = compute_dashboard_analytics(self.db, time_range="7d", detail_day=day_yest)
+        self.assertEqual(d_yest["day_detail"]["turns"], 1)
+        self.assertAlmostEqual(d_yest["day_detail"]["cost_usd"], 3.21, places=2)
+        self.assertAlmostEqual(d_yest["day_detail"]["cache_hit_rate_pct"], 50.0, places=1)
+        self.assertIsNone(d_yest["day_detail"]["context_series"])
+
+        # 3. Selecting an empty date returns clean zeros without errors; invalid date is ignored safely
+        d_empty = compute_dashboard_analytics(self.db, time_range="7d", detail_day=day_empty)
+        self.assertEqual(d_empty["day_detail"]["turns"], 0)
+        self.assertEqual(d_empty["day_detail"]["cost_usd"], 0.0)
+        self.assertIsNone(d_empty["day_detail"]["cache_hit_rate_pct"])
+        self.assertEqual(d_empty["day_detail"]["model_breakdown"], [])
+
+        d_bad = compute_dashboard_analytics(self.db, time_range="7d", detail_day="not-a-date")
+        self.assertIsNone(d_bad["day_detail"])
 
 
 class TestHttpServerEndpoints(unittest.TestCase):
@@ -1776,6 +1848,9 @@ class TestHttpServerEndpoints(unittest.TestCase):
         code, dash5h = self._req("/api/dashboard?range=current_5h")
         self.assertEqual(code, 200)
         self.assertEqual(dash5h["time_range"], "current_5h")
+        code, dash_day = self._req("/api/dashboard?range=7d&day=2026-12-13")
+        self.assertEqual(code, 200)
+        self.assertEqual(dash_day["day_detail"]["day"], "2026-12-13")
         code, bak = self._req("/api/export/backup")
         self.assertEqual(code, 200)
         self.assertEqual(bak["version"], 2)

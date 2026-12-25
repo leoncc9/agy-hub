@@ -22,6 +22,7 @@
     poolGroup: "gemini",
     remainingBasis: "weekly",
     mixBasis: "baseline",
+    selectedDay: "",
     settingsTab: "schedule",
     expandedLogs: new Set(),
     dashboard: null,
@@ -112,12 +113,12 @@
 
   function fmtCountdown(isoStr, remFrac = null) {
     if (remFrac !== null && remFrac !== undefined && Number(remFrac) >= 0.999999) {
-      return { active: false, text: "满血待激活 · 待签到" };
+      return { active: false, text: "未激活 · 待签到" };
     }
     if (!isoStr) return { active: false, text: "未启动倒计时" };
     const dt = new Date(isoStr);
     if (Number.isNaN(dt.getTime()) || dt.getUTCFullYear() <= 1971) {
-      return { active: false, text: "满血待激活 · 待签到" };
+      return { active: false, text: "未激活 · 待签到" };
     }
     const diffSec = Math.floor((dt.getTime() - Date.now()) / 1000);
     if (diffSec <= 0) return { active: false, text: "周期已到期 · 待补签" };
@@ -151,6 +152,27 @@
     const h = Math.floor(total / 60);
     const m = total % 60;
     return h > 0 ? `${h}h${String(m).padStart(2, "0")}m` : `${m}m`;
+  }
+
+  function todayLocalIso() {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  }
+
+  function shiftDayIso(dayStr, deltaDays) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dayStr || ""));
+    if (!m) return todayLocalIso();
+    const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + Number(deltaDays || 0));
+    const p = (n) => String(n).padStart(2, "0");
+    return `${dt.getFullYear()}-${p(dt.getMonth() + 1)}-${p(dt.getDate())}`;
+  }
+
+  function setSelectedDay(dayStr) {
+    const next = String(dayStr || "").trim();
+    if (next === state.selectedDay) return;
+    state.selectedDay = next;
+    loadDashboard();
   }
 
   function modelDotColor(name) {
@@ -224,6 +246,7 @@
   async function loadDashboard() {
     const qs = new URLSearchParams({ range: state.timeRange, pool: state.poolGroup });
     if (state.selectedAccountIds.length > 0) qs.set("accounts", state.selectedAccountIds.join(","));
+    if (state.selectedDay) qs.set("day", state.selectedDay);
     try {
       const data = await api(`/api/dashboard?${qs.toString()}`);
       const validIds = new Set((data.accounts || []).map((a) => a.id));
@@ -413,7 +436,7 @@
 
     const switchAlertHtml = suspect ? `
       <div class="switch-alert-box">
-        <div class="switch-alert-title">检测到本机账号指纹突变，已自动暂停写入原账号防止串号</div>
+        <div class="switch-alert-title">检测到本机可能已切换账号，已暂停写入原账号</div>
         <div class="switch-alert-desc">${escapeHtml(maskEmailsInText(lh.switch_reason || "请确认当前本机登录的是账号池中的哪一个账号："))}</div>
         <div class="switch-quick-btns">
           ${accounts.map((a) =>
@@ -455,8 +478,9 @@
   function renderPoolInsights(rec, stag, settings, accounts = []) {
     const enabledCount = accounts.filter((a) => a.enabled).length;
     const singleMode = enabledCount <= 1;
+    const checkinOn = Boolean(settings?.global_checkin_enabled);
     let recHtml = singleMode
-      ? `<span class="insight-rec"><span class="insight-accent">✦ 单号本机模式</span> · 已开启本机 5h 自动签到守护，随时可点击右上角添加更多池账号</span>`
+      ? `<span class="insight-rec"><span class="insight-accent">✦ 单号模式</span> · ${checkinOn ? "5h 自动签到守护运行中" : "5h 自动签到已暂停"}，可随时在右上角添加更多账号</span>`
       : `<span class="insight-rec"><span class="insight-accent">✦ 切号推荐</span> · 同步 2 个以上账号后自动计算最优消耗顺序</span>`;
     if (!singleMode && rec.best_next_switch) {
       recHtml = `<span class="insight-rec"><span class="insight-accent">✦ 推荐下个切入</span> · <strong>${escapeHtml(rec.best_next_switch.account_name)}</strong>（${escapeHtml(rec.best_next_switch.reason)}）</span>`;
@@ -620,7 +644,7 @@
             <span>窗口消耗 ${rangeCost} · ${rangeTurns} 轮</span>
           </div>
 
-          ${hasErr ? `<div class="acc-error-banner ${isTransientErr ? "is-warn" : ""}">${isTransientErr ? "单次网络抖动（下轮将自动重连）：" : ""}${escapeHtml(maskEmailsInText(acc.last_sync_error))}</div>` : ""}
+          ${hasErr ? `<div class="acc-error-banner ${isTransientErr ? "is-warn" : ""}">${isTransientErr ? "暂时无法连接，下轮将自动重试：" : ""}${escapeHtml(maskEmailsInText(acc.last_sync_error))}</div>` : ""}
 
           <div class="acc-actions">
             <label class="acc-switch-wrap ${!acc.enabled ? "is-disabled" : ""}">
@@ -631,7 +655,7 @@
               <span>5h 自动签到</span>
             </label>
             <div class="acc-btn-group">
-              ${!isLocal ? `<button class="pill-btn pill-ghost pill-sm acc-set-local-btn" data-id="${escapeHtml(acc.id)}" title="纯本地记账标记（不修改登录凭据）：手动切换官方 Antigravity 登录后点此标记归属">标记本机在用</button>` : ""}
+              ${!isLocal ? `<button class="pill-btn pill-ghost pill-sm acc-set-local-btn" data-id="${escapeHtml(acc.id)}" title="标记此号为本机当前登录账号">标记本机在用</button>` : ""}
               <button class="pill-btn pill-secondary pill-sm acc-sync-btn" data-id="${escapeHtml(acc.id)}" ${!canOp ? "disabled" : ""} title="${canOp ? "立即同步此账号" : "未配置后台节点且非本机当前账号"}">同步</button>
               <button class="pill-btn pill-primary pill-sm acc-checkin-btn" data-id="${escapeHtml(acc.id)}" ${!canOp ? "disabled" : ""} title="${canOp ? "立即用低耗模型触发 5h 重置周期" : "需切到本机或绑定 WSL/SSH 后台节点"}">立即签到</button>
               <button class="pill-btn pill-ghost pill-sm acc-edit-btn" data-id="${escapeHtml(acc.id)}">配置</button>
@@ -660,7 +684,7 @@
     list.innerHTML = logs.map((l) => {
       const key = `${l.id || ""}|${l.started_at || ""}|${l.account_id || ""}`;
       const kind = l.status === "success" ? "ok" : l.status === "error" ? "err" : "skip";
-      const trig = l.trigger_type === "auto_smart" ? "智能到期" : l.trigger_type === "manual" ? "手动" : (l.trigger_type || "自动");
+      const trig = l.trigger_type === "auto_smart" ? "自动" : l.trigger_type === "manual" ? "手动" : (l.trigger_type || "自动");
       const detail = l.status === "success"
         ? `新周期至 ${fmtLocalTime(l.after_5h_reset)}`
         : maskEmailsInText(l.message || (l.status === "error" ? "签到失败" : "已跳过"));
@@ -691,14 +715,40 @@
   // ---- iOS Storage Bar + Apple Screen-Time Interactive Daily Chart ----
   function renderBillingMixAndChart(data) {
     const k = data.kpis || {};
-    const mix = k.billing_mix || {};
+    const detail = (state.selectedDay && data.day_detail && data.day_detail.day === state.selectedDay)
+      ? data.day_detail : null;
+    const bounds = data.available_date_bounds || {};
+    const today = todayLocalIso();
+
+    const dateInput = $("spendDateInput");
+    if (dateInput) {
+      dateInput.max = today;
+      dateInput.min = bounds.min_day || "";
+      dateInput.value = state.selectedDay || "";
+    }
+    const dateLabel = $("spendDateLabel");
+    if (dateLabel) dateLabel.textContent = state.selectedDay || "选择日期";
+    $("dayPickerTrigger")?.classList.toggle("is-active", Boolean(state.selectedDay));
+    $("clearDayBtn")?.classList.toggle("hidden", !state.selectedDay);
+    const nextBtn = $("nextDayBtn");
+    if (nextBtn) nextBtn.disabled = !state.selectedDay || state.selectedDay >= today;
+    const prevBtn = $("prevDayBtn");
+    if (prevBtn) prevBtn.disabled = Boolean(bounds.min_day && state.selectedDay && state.selectedDay <= bounds.min_day);
+
+    const mix = detail ? (detail.billing_mix || {}) : (k.billing_mix || {});
     const sCache = Math.max(0, (mix.share_cache || 0) * 100);
     const sInput = Math.max(0, (mix.share_input || 0) * 100);
     const sOutput = Math.max(0, (mix.share_output || 0) * 100);
 
-    $("mixDetailSub").textContent = k.structure_measured
-      ? "当前窗口实测缓存读取 / 新鲜输入 / 输出思考占比"
-      : "当前窗口样本不足，下方结构参考近 14 天实测占比";
+    if (detail) {
+      $("mixDetailSub").textContent = detail.turns > 0
+        ? `${detail.day} · 消耗 ${fmtUsd(detail.cost_usd)} · ${Number(detail.turns).toLocaleString("en-US")} 轮${detail.cache_hit_rate_pct != null ? ` · 缓存命中 ${Number(detail.cache_hit_rate_pct).toFixed(1)}%` : ""}`
+        : `${detail.day} · 当日暂无消耗记录`;
+    } else {
+      $("mixDetailSub").textContent = k.structure_measured
+        ? "实测缓存读取 / 新鲜输入 / 输出思考占比 · 点击柱条可按日查看"
+        : "当前窗口样本不足，下方结构参考近 14 天实测占比";
+    }
 
     const segs = [
       { cls: "seg-cache", pct: sCache, title: `缓存读取 ${sCache.toFixed(1)}%` },
@@ -716,11 +766,15 @@
       <span class="legend-item"><i class="legend-dot seg-output"></i>输出 ${sOutput.toFixed(1)}% (${fmtTokensCN(mix.output_tokens || 0)})</span>
     `;
 
-    const series = data.daily_series || [];
+    const series = (detail && Array.isArray(detail.context_series) && detail.context_series.length)
+      ? detail.context_series
+      : (data.daily_series || []);
     const chartEl = $("dailySpendChart");
     if (!series.length) {
       chartEl.innerHTML = `<div class="empty-cell">当前时间窗口暂无消耗日志</div>`;
+      chartEl.onmousemove = null;
       chartEl.onmouseleave = null;
+      chartEl.onclick = null;
     } else {
       const sliced = series.slice(-14);
       const maxCost = Math.max(...sliced.map((d) => Number(d.cost_usd || 0)), 0.01);
@@ -731,6 +785,8 @@
       const step = plotW / sliced.length;
       const barW = Math.max(10, Math.min(24, step * 0.56));
       const labelStride = sliced.length > 10 ? 2 : 1;
+      const selDay = state.selectedDay;
+      const hasSelInChart = Boolean(selDay && sliced.some((d) => d.day === selDay));
 
       const gridLines = [0, 0.5, 1].map((ratio) => {
         const gy = padT + plotH * (1 - ratio);
@@ -749,23 +805,30 @@
         const x = cx - barW / 2;
         const y = padT + (plotH - bh);
         const rx = Math.min(5, barW / 2);
-        const showLbl = i % labelStride === 0 || i === sliced.length - 1;
+        const isSel = Boolean(selDay && d.day === selDay);
+        const showLbl = isSel || i % labelStride === 0 || i === sliced.length - 1;
+        const baseOp = hasSelInChart ? (isSel ? "1" : "0.36") : "0.88";
+        const bgOp = isSel ? "0.9" : "0";
         return `
           <g>
-            <rect class="chart-col-bg" x="${(padL + i * step + 2).toFixed(1)}" y="${padT}" width="${Math.max(4, step - 4).toFixed(1)}" height="${plotH}" rx="6" fill="var(--fill-hover)" opacity="0"/>
-            <rect class="chart-bar-pill" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="${rx.toFixed(1)}" fill="url(#iosBarGrad)" opacity="0.88"/>
-            ${showLbl ? `<text x="${cx.toFixed(1)}" y="${(h - 6).toFixed(1)}" text-anchor="middle" fill="var(--text-3)" font-size="9.5" font-family="var(--font-mono)">${escapeHtml(String(d.day || "").slice(5))}</text>` : ""}
-            <rect class="chart-hit" data-idx="${i}" data-cx="${cx.toFixed(1)}" data-y="${y.toFixed(1)}" x="${(padL + i * step).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${plotH}" fill="transparent"/>
+            <rect class="chart-col-bg" data-day="${escapeHtml(d.day || "")}" x="${(padL + i * step + 2).toFixed(1)}" y="${padT}" width="${Math.max(4, step - 4).toFixed(1)}" height="${plotH}" rx="6" fill="var(--fill-hover)" opacity="${bgOp}"/>
+            <rect class="chart-bar-pill" data-day="${escapeHtml(d.day || "")}" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="${rx.toFixed(1)}" fill="${isSel ? "url(#iosBarGradActive)" : "url(#iosBarGrad)"}" opacity="${baseOp}"/>
+            ${showLbl ? `<text x="${cx.toFixed(1)}" y="${(h - 6).toFixed(1)}" text-anchor="middle" fill="${isSel ? "var(--blue)" : "var(--text-3)"}" font-weight="${isSel ? "700" : "400"}" font-size="9.5" font-family="var(--font-mono)">${escapeHtml(String(d.day || "").slice(5))}</text>` : ""}
+            <rect class="chart-hit" data-idx="${i}" data-day="${escapeHtml(d.day || "")}" data-cx="${cx.toFixed(1)}" data-y="${y.toFixed(1)}" x="${(padL + i * step).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${plotH}" fill="transparent"/>
           </g>
         `;
       }).join("");
 
       chartEl.innerHTML = `
-        <svg class="chart-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="每日等效消耗柱状图">
+        <svg class="chart-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="每日消耗柱状图">
           <defs>
             <linearGradient id="iosBarGrad" x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stop-color="var(--teal)"/>
               <stop offset="100%" stop-color="var(--blue)"/>
+            </linearGradient>
+            <linearGradient id="iosBarGradActive" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="var(--blue)"/>
+              <stop offset="100%" stop-color="var(--indigo)"/>
             </linearGradient>
           </defs>
           ${gridLines}
@@ -778,18 +841,35 @@
       const barEls = chartEl.querySelectorAll(".chart-bar-pill");
       const bgEls = chartEl.querySelectorAll(".chart-col-bg");
 
+      const restoreBars = () => {
+        barEls.forEach((b) => {
+          const isSel = Boolean(selDay && b.dataset.day === selDay);
+          b.setAttribute("opacity", hasSelInChart ? (isSel ? "1" : "0.36") : "0.88");
+        });
+        bgEls.forEach((g) => {
+          const isSel = Boolean(selDay && g.dataset.day === selDay);
+          g.setAttribute("opacity", isSel ? "0.9" : "0");
+        });
+      };
+
       chartEl.onmousemove = (e) => {
         const hit = e.target.closest?.(".chart-hit");
         if (!hit) return;
         const idx = Number(hit.dataset.idx);
         const item = sliced[idx];
         if (!item) return;
-        barEls.forEach((b, bi) => b.setAttribute("opacity", bi === idx ? "1" : "0.42"));
-        bgEls.forEach((g, bi) => g.setAttribute("opacity", bi === idx ? "1" : "0"));
+        barEls.forEach((b, bi) => {
+          const isSel = Boolean(selDay && b.dataset.day === selDay);
+          b.setAttribute("opacity", bi === idx || isSel ? "1" : "0.36");
+        });
+        bgEls.forEach((g, bi) => {
+          const isSel = Boolean(selDay && g.dataset.day === selDay);
+          g.setAttribute("opacity", bi === idx ? "1" : isSel ? "0.7" : "0");
+        });
         const clampedPct = Math.max(18, Math.min(82, (Number(hit.dataset.cx) / w) * 100));
         const yPx = (Number(hit.dataset.y) / h) * chartEl.clientHeight;
         tooltip.innerHTML = `
-          <div class="tt-date">${escapeHtml(item.day)}</div>
+          <div class="tt-date">${escapeHtml(item.day)}${item.day === selDay ? " · 已选中" : ""}</div>
           <div class="tt-cost">${fmtUsd(item.cost_usd)}</div>
           <div class="tt-meta">${Number(item.turns || 0).toLocaleString("en-US")} 轮 · ${fmtTokensCN(item.total_tokens)} tok</div>
         `;
@@ -800,12 +880,21 @@
 
       chartEl.onmouseleave = () => {
         tooltip.classList.remove("is-visible");
-        barEls.forEach((b) => b.setAttribute("opacity", "0.88"));
-        bgEls.forEach((g) => g.setAttribute("opacity", "0"));
+        restoreBars();
+      };
+
+      chartEl.onclick = (e) => {
+        const hit = e.target.closest?.(".chart-hit");
+        if (!hit || !hit.dataset.day) return;
+        setSelectedDay(hit.dataset.day === state.selectedDay ? "" : hit.dataset.day);
       };
     }
 
-    const mb = data.model_breakdown || [];
+    const mb = detail ? (detail.model_breakdown || []) : (data.model_breakdown || []);
+    if (!mb.length) {
+      $("modelBreakdown").innerHTML = `<div class="empty-cell">${detail ? "当日暂无模型消耗记录" : "当前窗口暂无模型消耗记录"}</div>`;
+      return;
+    }
     const maxCost = Math.max(...mb.map((m) => Number(m.cost_usd || 0)), 0.0001);
     $("modelBreakdown").innerHTML = mb.map((m) => {
       const tot = Number(m.input_tokens || 0) + Number(m.cache_read_tokens || 0) + Number(m.output_tokens || 0);
@@ -850,7 +939,7 @@
           <label class="field"><span>远端 agy 路径</span><input id="cfgAgyBin" value="${escapeHtml(cfg.agy_bin || "/data/home/.local/bin/agy")}" /></label>
           <label class="field"><span>远端 brain 目录</span><input id="cfgBrainDir" value="${escapeHtml(cfg.brain_dir || "/data/home/.gemini/antigravity/brain")}" /></label>
         </div>
-        <div class="transport-tip">通过 <code>wsl ... ib exec &lt;box&gt;</code> 纯只读采集官方 <code>agy usage --json</code> 与对话日志，绝不触碰或重启工作机服务。</div>
+        <div class="transport-tip">通过 <code>wsl ... ib exec &lt;box&gt;</code> 读取远端工作机的 <code>agy usage --json</code> 与对话日志。</div>
       `;
     } else if (transport === "wsl") {
       box.innerHTML = `
@@ -862,7 +951,7 @@
           <label class="field"><span>容器内 agy 路径</span><input id="cfgAgyBin" value="${escapeHtml(cfg.agy_bin || "agy")}" /></label>
           <label class="field"><span>brain 日志目录</span><input id="cfgBrainDir" value="${escapeHtml(cfg.brain_dir || "~/.gemini/antigravity/brain")}" /></label>
         </div>
-        <div class="transport-tip">单机多开推荐：运行 <code>scripts/setup_wsl_nodes.ps1</code> 创建独立用户，再执行 <code>wsl -d Ubuntu-24.04 -u agypro2 -- agy</code> 完成 OAuth 登录。</div>
+        <div class="transport-tip">运行 <code>scripts/setup_wsl_nodes.ps1</code> 创建独立用户，再执行 <code>wsl -d Ubuntu-24.04 -u agypro2 -- /usr/local/bin/agy</code> 登录即可。</div>
       `;
     } else if (transport === "ssh") {
       box.innerHTML = `
@@ -876,14 +965,14 @@
           <label class="field"><span>known_hosts 路径 (可选，填写则严格校验)</span><input id="cfgSshKnownHosts" value="${escapeHtml(cfg.ssh_known_hosts || "")}" placeholder="~/.ssh/known_hosts" /></label>
         </div>
         <div class="form-grid two-col">
-          <label class="field"><span>远端降权执行用户 (可选)</span><input id="cfgSshRunAs" value="${escapeHtml(cfg.ssh_run_as || "")}" placeholder="例如 botuser（留空同登录用户）" /></label>
+          <label class="field"><span>远端执行用户 (可选)</span><input id="cfgSshRunAs" value="${escapeHtml(cfg.ssh_run_as || "")}" placeholder="例如 botuser（留空同登录用户）" /></label>
           <label class="field"><span>远端 HOME (可选)</span><input id="cfgRemoteHome" value="${escapeHtml(cfg.remote_home || "")}" placeholder="例如 /data/home" /></label>
         </div>
         <div class="form-grid two-col">
           <label class="field"><span>远端 agy 路径</span><input id="cfgAgyBin" value="${escapeHtml(cfg.agy_bin || "agy")}" /></label>
           <label class="field"><span>远端 brain 日志目录</span><input id="cfgBrainDir" value="${escapeHtml(cfg.brain_dir || "~/.gemini/antigravity/brain")}" /></label>
         </div>
-        <div class="transport-tip">通过免密 SSH 远端只读采集官方 <code>agy usage --json</code> 与日志；填写「降权用户」后以 <code>runuser</code>/<code>sudo -n</code> 隔离权限执行。</div>
+        <div class="transport-tip">通过免密 SSH 拉取远端 <code>agy usage --json</code> 与日志；填写执行用户后将自动通过 <code>runuser</code> / <code>sudo -n</code> 切换身份。</div>
       `;
     } else if (transport === "docker") {
       box.innerHTML = `
@@ -1156,6 +1245,7 @@
     const btn = e.target.closest(".seg-btn");
     if (!btn) return;
     state.timeRange = btn.dataset.range;
+    state.selectedDay = "";
     document.querySelectorAll("#rangeChips .seg-btn").forEach((c) => {
       c.classList.toggle("active", c === btn);
       c.setAttribute("aria-selected", c === btn ? "true" : "false");
@@ -1164,6 +1254,36 @@
     syncRemainingBasisUI();
     loadDashboard();
   });
+
+  $("dayPickerTrigger")?.addEventListener("click", () => {
+    const input = $("spendDateInput");
+    if (!input) return;
+    if (typeof input.showPicker === "function") {
+      try { input.showPicker(); } catch {}
+    }
+  });
+
+  $("spendDateInput")?.addEventListener("change", (e) => {
+    setSelectedDay(e.target.value || "");
+  });
+
+  $("prevDayBtn")?.addEventListener("click", () => {
+    const bounds = state.dashboard?.available_date_bounds || {};
+    if (!state.selectedDay) {
+      setSelectedDay(bounds.max_day || todayLocalIso());
+      return;
+    }
+    setSelectedDay(shiftDayIso(state.selectedDay, -1));
+  });
+
+  $("nextDayBtn")?.addEventListener("click", () => {
+    if (!state.selectedDay) return;
+    const today = todayLocalIso();
+    const next = shiftDayIso(state.selectedDay, 1);
+    if (next <= today) setSelectedDay(next);
+  });
+
+  $("clearDayBtn")?.addEventListener("click", () => setSelectedDay(""));
 
   $("mixBasisToggle").addEventListener("click", (e) => {
     const btn = e.target.closest(".seg-btn");
@@ -1190,7 +1310,7 @@
     const checked = e.target.checked;
     try {
       await api("/api/settings", { method: "PUT", body: JSON.stringify({ global_checkin_enabled: checked }) });
-      toast(`全局 5h 自动签到已${checked ? "开启" : "暂停"}`);
+      toast(`5h 自动签到已${checked ? "开启" : "暂停"}`);
       loadDashboard();
     } catch (err) {
       toast(err.message, "err");
@@ -1257,7 +1377,7 @@
     btn.textContent = "同步中...";
     try {
       const res = await api("/api/local/sync", { method: "POST" });
-      if (res.switch_suspected) toast("检测到本机疑似切号，请在本机栏确认归属槽位", "err");
+      if (res.switch_suspected) toast("检测到本机可能已切号，请确认当前归属账号", "err");
       else if (res.auto_switched) toast(`自动识别切号：${res.reason}`);
       else toast(`本机同步完成（归属 ${res.account_id}，新增 ${res.new_events || 0} 条日志）`);
     } catch (err) {

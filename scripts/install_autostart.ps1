@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Register or remove a Windows Scheduled Task so Antigravity Pro Hub runs silently at logon.
+    Register or remove a Windows Scheduled Task so AGY Hub runs silently at logon.
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\install_autostart.ps1
     powershell -ExecutionPolicy Bypass -File scripts\install_autostart.ps1 -Uninstall
@@ -46,7 +46,7 @@ Register-ScheduledTask `
     -Action $Action `
     -Trigger $Trigger `
     -Settings $Settings `
-    -Description "Antigravity Pro Hub — 4-account quota analytics and smart 5h check-in daemon" `
+    -Description "AGY Hub — Quota analytics and 5h check-in daemon" `
     -Force | Out-Null
 
 Start-ScheduledTask -TaskName $TaskName

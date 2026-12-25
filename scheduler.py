@@ -257,7 +257,7 @@ class HubScheduler:
                         "action": "suspect_switch",
                         "account_id": cur_id,
                         "match_method": "suspect",
-                        "reason": f"原账号周池余量 {float(prev_w_rem)*100:.1f}%，本机突然变为满血未激活状态，疑似已切换新号",
+                        "reason": f"原账号周池余量 {float(prev_w_rem)*100:.1f}%，本机当前显示 100% 未激活状态，疑似已切换新号",
                     }
                 # Case C: remaining weekly quota jumped upward by > 2% before weekly reset expired
                 if (
@@ -503,7 +503,7 @@ class HubScheduler:
             )
             if should_alert:
                 self.db.mark_account_alert_sent(account_id, utc_now_iso())
-                title = f"Antigravity 节点异常告警 · {name}"
+                title = f"AGY Hub · 节点异常 ({name})"
                 msg = (
                     f"账号 {name} ({account_id}) 已连续失败 {cur_f} 次，请检查登录态或代理连通性。\n"
                     f"最近报错: {error_msg[:260]}"
@@ -516,7 +516,7 @@ class HubScheduler:
                         pass
         elif cur_f == 0 and prev_f >= threshold:
             self.db.mark_account_alert_sent(account_id, "")
-            title = f"Antigravity 节点已恢复 · {name}"
+            title = f"AGY Hub · 节点已恢复 ({name})"
             msg = f"账号 {name} ({account_id}) 在连续失败 {prev_f} 次后已恢复正常同步。"
             send_webhook_alert(settings, title, msg, level="info")
             if self.on_alert_event:

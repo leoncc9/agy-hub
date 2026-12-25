@@ -1,4 +1,4 @@
-"""Antigravity Pro Hub — Native Windows Desktop Application (WebView2 + System Tray).
+"""AGY Hub — Native Windows Desktop Application (WebView2 + System Tray).
 
 Features:
 - Single-instance lock: double-clicking the app wakes and focuses the running window even from tray
@@ -335,7 +335,7 @@ class DesktopHubApp:
         self.ctx.db.set_settings({"global_checkin_enabled": not cur})
         self._notify(
             "5h 自动签到设置",
-            f"全局 5h 自动签到已{'开启' if not cur else '暂停'}",
+            f"5h 自动签到已{'开启' if not cur else '暂停'}",
         )
         if self.tray:
             self.tray.update_menu()
@@ -409,7 +409,7 @@ class DesktopHubApp:
             pystray.MenuItem("立即同步全部额度", self._tray_sync_all),
             pystray.MenuItem("一键补签未激活号", self._tray_checkin_dormant),
             pystray.MenuItem(
-                "全局 5h 自动签到",
+                "5h 自动签到",
                 self._tray_toggle_global_checkin,
                 checked=lambda _: bool(
                     self.ctx and self.ctx.db.get_setting("global_checkin_enabled", True)
@@ -539,7 +539,7 @@ class DesktopHubApp:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Antigravity Pro Hub Desktop Application")
+    parser = argparse.ArgumentParser(description="AGY Hub Desktop Application")
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--db", default="")

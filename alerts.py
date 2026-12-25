@@ -1,4 +1,4 @@
-"""Webhook & desktop alert dispatcher for Antigravity Pro Hub.
+"""Webhook & desktop alert dispatcher for AGY Hub.
 
 Supports Feishu/Lark, DingTalk, WeCom, Telegram Bot API, ServerChan, and generic JSON webhooks.
 Zero third-party dependencies (uses urllib.request).
