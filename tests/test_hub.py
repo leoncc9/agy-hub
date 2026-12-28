@@ -2082,6 +2082,151 @@ class TestHttpServerEndpoints(unittest.TestCase):
         self.assertEqual(res7["baseline_window"], "7d")
         self.assertEqual(res7["kpis"]["baseline_mix"]["window"], "7d")
 
+    def test_ssh_port_timeout_transient_and_proxy_tunnel_fallback(self) -> None:
+        """OpenSSH 'Connection to <ip> port 22 timed out' must be transient and auto-fallback via local proxy."""
+        import socket
+        import subprocess
+        from unittest.mock import patch
+        import collectors
+
+        msg = "agy usage failed (ssh): Connection to 198.51.100.10 port 22 timed out"
+        self.assertTrue(collectors._is_transient_network_error(msg))
+        self.assertTrue(collectors.is_transient_sync_error(msg))
+
+        # 1. Real in-process HTTP CONNECT loopback tunnel end-to-end test
+        echo_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        echo_srv.bind(("127.0.0.1", 0))
+        echo_srv.listen(2)
+        echo_port = echo_srv.getsockname()[1]
+
+        proxy_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        proxy_srv.bind(("127.0.0.1", 0))
+        proxy_srv.listen(2)
+        proxy_port = proxy_srv.getsockname()[1]
+        seen_connect_line: list[str] = []
+
+        def _run_echo() -> None:
+            try:
+                c, _ = echo_srv.accept()
+                data = c.recv(1024)
+                c.sendall(b"ECHO:" + data)
+                c.close()
+            except OSError:
+                pass
+
+        def _run_fake_http_proxy() -> None:
+            try:
+                c, _ = proxy_srv.accept()
+                req = c.recv(4096).decode("ascii", errors="replace")
+                seen_connect_line.append(req.splitlines()[0] if req else "")
+                c.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                up = socket.create_connection(("127.0.0.1", echo_port), timeout=5.0)
+                c.settimeout(5.0)
+                up.settimeout(5.0)
+                payload = c.recv(1024)
+                up.sendall(payload)
+                resp = up.recv(1024)
+                c.sendall(resp)
+                up.close()
+                c.close()
+            except OSError:
+                pass
+
+        t_e = threading.Thread(target=_run_echo, daemon=True)
+        t_p = threading.Thread(target=_run_fake_http_proxy, daemon=True)
+        t_e.start()
+        t_p.start()
+        try:
+            with collectors._open_ssh_proxy_tunnel("example.test", 22, "http", "127.0.0.1", proxy_port) as loc_port:
+                cli = socket.create_connection(("127.0.0.1", loc_port), timeout=5.0)
+                cli.sendall(b"SSH-2.0-Test")
+                reply = cli.recv(1024)
+                cli.close()
+            self.assertEqual(reply, b"ECHO:SSH-2.0-Test")
+            self.assertTrue(seen_connect_line and "CONNECT example.test:22 HTTP/1.1" in seen_connect_line[0])
+        finally:
+            echo_srv.close()
+            proxy_srv.close()
+
+        # 2. _run_ssh_command falls back to proxy tunnel with strict HostKeyAlias on port-22 timeout
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd, timeout=60):
+            seen_cmds.append(list(cmd))
+            if len(seen_cmds) == 1:
+                return subprocess.CompletedProcess(cmd, 255, "", "Connection to 198.51.100.10 port 22 timed out")
+            return subprocess.CompletedProcess(cmd, 0, '{"ok": true}', "")
+
+        cfg = {
+            "ssh_host": "node.example.test",
+            "ssh_port": 22,
+            "ssh_user": "root",
+            "ssh_known_hosts": "~/.ssh/known_hosts_demo",
+        }
+        with (
+            patch.object(collectors, "_detect_ssh_fallback_proxy", return_value=("http", "127.0.0.1", 7897)),
+            patch.object(collectors, "_run_subprocess", side_effect=fake_run),
+        ):
+            proc = collectors._run_ssh_command(cfg, "echo ok", timeout=30, retry_transient_any_rc=True)
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(len(seen_cmds), 2)
+        self.assertIn("HostKeyAlias=node.example.test", seen_cmds[1])
+        self.assertIn("root@127.0.0.1", seen_cmds[1])
+        self.assertIn("StrictHostKeyChecking=yes", seen_cmds[1])
+
+    def test_free_tier_no_5h_pool_guard_and_pool_exclusion(self) -> None:
+        """Downgraded Free-tier accounts (weekly only, no 5h bucket) must block check-in and not inflate Pro sums."""
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(Path(td) / "free_guard.db")
+            db.upsert_account({"id": "pro-1", "name": "FreeDowngraded", "transport": "wsl", "enabled": True, "checkin_enabled": True})
+            db.upsert_account({"id": "pro-2", "name": "ActivePro", "transport": "wsl", "enabled": True, "checkin_enabled": True})
+
+            now = datetime.now(timezone.utc)
+            wk_rst = (now + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            h5_rst = (now + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            db.record_quota_snapshot(
+                "pro-1",
+                {
+                    "gemini_weekly_rem": 0.98,
+                    "gemini_weekly_reset": wk_rst,
+                    "gemini_5h_rem": None,
+                    "gemini_5h_reset": "",
+                    "p3_weekly_rem": None,
+                    "p3_5h_rem": None,
+                },
+            )
+            db.record_quota_snapshot(
+                "pro-2",
+                {
+                    "gemini_weekly_rem": 0.60,
+                    "gemini_weekly_reset": wk_rst,
+                    "gemini_5h_rem": 0.80,
+                    "gemini_5h_reset": h5_rst,
+                    "p3_weekly_rem": 1.0,
+                    "p3_5h_rem": 1.0,
+                },
+            )
+
+            sch = HubScheduler(db)
+            snap1 = db.get_latest_snapshot("pro-1")
+            self.assertFalse(sch._needs_gemini_checkin("pro-1", snap1, now, 60, 1800))
+            res = sch.checkin_account("pro-1", trigger_type="manual", pool_group="gemini", force=True)
+            self.assertFalse(res["ok"])
+            self.assertIn("无 5h 额度池", res["error"])
+
+            dash = compute_dashboard_analytics(db, time_range="7d")
+            acc_map = {a["id"]: a for a in dash["accounts"]}
+            self.assertTrue(acc_map["pro-1"]["no_5h_pool"])
+            self.assertEqual(acc_map["pro-1"]["checkin_state"], "no_5h_pool")
+            self.assertEqual(acc_map["pro-1"]["stagger_wait_until"], "")
+            self.assertFalse(acc_map["pro-2"]["no_5h_pool"])
+            # Pool remaining sum must equal ActivePro's 0.60 only (not 0.60 + 0.98 = 1.58!)
+            self.assertAlmostEqual(dash["kpis"]["scope_weekly_rem_sum"], 0.60, places=3)
+            # Recommender must never recommend downgraded Free account
+            ranked_ids = [r["account_id"] for r in dash["recommendation"]["ranked"]]
+            self.assertNotIn("pro-1", ranked_ids)
+            self.assertIn("pro-2", ranked_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

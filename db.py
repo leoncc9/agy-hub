@@ -60,6 +60,13 @@ def is_cycle_active(
     return is_reset_active(reset_iso, now)
 
 
+def is_no_5h_free_tier(snap: dict[str, Any] | None) -> bool:
+    """Return True when Google returned a weekly Gemini pool without any 5h bucket (e.g. Free tier)."""
+    if not isinstance(snap, dict):
+        return False
+    return snap.get("gemini_weekly_rem") is not None and snap.get("gemini_5h_rem") is None
+
+
 # Same-cycle promotional/holiday bonus resets (e.g. Google refilling quota back to ~100%
 # WITHOUT changing reset_time) produce large upward jumps, unlike transient ~1-3% pre-hold refunds.
 MID_CYCLE_RESET_MIN_JUMP = 0.08

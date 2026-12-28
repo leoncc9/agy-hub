@@ -18,7 +18,7 @@ from collectors import (
     scan_local_transcripts,
     trigger_account_checkin,
 )
-from db import DEFAULT_PROMPT_POOL, Database, is_cycle_active, is_reset_active, parse_iso, utc_now_iso
+from db import DEFAULT_PROMPT_POOL, Database, is_cycle_active, is_no_5h_free_tier, is_reset_active, parse_iso, utc_now_iso
 from wsl_proxy_bridge import close_idle_wsl_proxy_bridges
 
 
@@ -578,6 +578,9 @@ class HubScheduler:
         local_now: datetime | None = None,
     ) -> bool:
         cfg = settings if settings is not None else self.db.get_all_settings()
+        # Accounts without a 5h quota bucket (e.g. downgraded to Free tier) must never auto-checkin.
+        if snap.get("gemini_5h_rem") is None:
+            return False
         if is_cycle_active(snap.get("gemini_5h_rem"), snap.get("gemini_5h_reset"), now):
             return False
         if is_in_quiet_hours(cfg, local_now=local_now):
@@ -625,6 +628,8 @@ class HubScheduler:
         local_now: datetime | None = None,
     ) -> bool:
         cfg = settings if settings is not None else self.db.get_all_settings()
+        if snap.get("p3_5h_rem") is None:
+            return False
         if is_cycle_active(snap.get("p3_5h_rem"), snap.get("p3_5h_reset"), now):
             return False
         if is_in_quiet_hours(cfg, local_now=local_now):
@@ -760,12 +765,14 @@ class HubScheduler:
         """Check in all enabled operable accounts (skipping disabled auto-checkin unless forced)."""
         lstate = self.db.get_local_host_state()
         active_local_id = "" if lstate.get("switch_suspected") else (lstate.get("active_account_id") or "")
+        latest_snaps = self.db.get_latest_snapshots_map()
         eligible = [
             a
             for a in self.db.list_accounts()
             if a["enabled"]
             and (a["transport"] in REMOTE_POLL_TRANSPORTS or a["id"] == active_local_id)
             and (force or a["checkin_enabled"])
+            and not (pool_group == "gemini" and is_no_5h_free_tier(latest_snaps.get(a["id"])))
         ]
         results: list[dict[str, Any]] = []
         for a in eligible:
@@ -814,6 +821,17 @@ class HubScheduler:
         rst_col = "gemini_5h_reset" if pool_group == "gemini" else "p3_5h_reset"
         before_rem = before_snap.get(rem_col) if before_snap else None
         before_rst = before_snap.get(rst_col) if before_snap else ""
+
+        if before_snap and before_rem is None and (
+            (pool_group == "gemini" and is_no_5h_free_tier(before_snap))
+            or (pool_group == "3p" and before_snap.get("p3_weekly_rem") is None and before_snap.get("gemini_weekly_rem") is not None)
+        ):
+            lock.release()
+            return {
+                "ok": False,
+                "account_id": account_id,
+                "error": f"{acc['name']} 当前无 5h 额度池（可能已掉 Pro 订阅退回免费版），已阻止签到以免白扣周池额度。",
+            }
 
         try:
             if not force and trigger_type != "manual":

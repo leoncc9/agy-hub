@@ -1098,17 +1098,20 @@
     const bestNextId = rec?.best_next_switch?.account_id || "";
     const enabled = accounts.filter((a) => a.enabled);
     const withSnap = enabled.filter((a) => a.snapshot);
-    const totalWRem = withSnap.reduce((s, a) => s + Number(a.snapshot.gemini_weekly_rem_effective ?? a.snapshot.gemini_weekly_rem ?? 0), 0);
-    const totalH5Rem = withSnap.reduce((s, a) => s + Number(a.snapshot.gemini_5h_rem_effective ?? a.snapshot.gemini_5h_rem ?? 0), 0);
-    const active5hCount = withSnap.filter((a) => a.gemini_5h_active).length;
+    const proSnaps = withSnap.filter((a) => !a.no_5h_pool);
+    const sumSnaps = proSnaps.length > 0 ? proSnaps : withSnap;
+    const proEnabledCount = enabled.filter((a) => !a.no_5h_pool).length || enabled.length;
+    const totalWRem = sumSnaps.reduce((s, a) => s + Number(a.snapshot.gemini_weekly_rem_effective ?? a.snapshot.gemini_weekly_rem ?? 0), 0);
+    const totalH5Rem = sumSnaps.reduce((s, a) => s + Number(a.snapshot.gemini_5h_rem_effective ?? a.snapshot.gemini_5h_rem ?? 0), 0);
+    const active5hCount = sumSnaps.filter((a) => a.gemini_5h_active).length;
     const remoteCount = enabled.filter((a) => a.has_remote_node).length;
 
     const multiAcc = enabled.length > 1;
     $("fleetSummaryPills").innerHTML = `
       ${multiAcc ? `<span class="summary-pill">快照 <strong>${withSnap.length}/${enabled.length}</strong></span>` : ""}
-      <span class="summary-pill">${multiAcc ? "周池汇总" : "周池"} <strong>${(totalWRem * 100).toFixed(0)}%</strong>${multiAcc ? `/${enabled.length * 100}%` : ""}</span>
-      <span class="summary-pill">${multiAcc ? "5h 汇总" : "5h 池"} <strong>${(totalH5Rem * 100).toFixed(0)}%</strong>${multiAcc ? `/${enabled.length * 100}%` : ""}</span>
-      ${multiAcc ? `<span class="summary-pill">5h 运行 <strong>${active5hCount}/${enabled.length}</strong></span>` : ""}
+      <span class="summary-pill">${multiAcc ? "Pro 周池汇总" : "周池"} <strong>${(totalWRem * 100).toFixed(0)}%</strong>${multiAcc ? `/${proEnabledCount * 100}%` : ""}</span>
+      <span class="summary-pill">${multiAcc ? "5h 汇总" : "5h 池"} <strong>${(totalH5Rem * 100).toFixed(0)}%</strong>${multiAcc ? `/${proEnabledCount * 100}%` : ""}</span>
+      ${multiAcc ? `<span class="summary-pill">5h 运行 <strong>${active5hCount}/${proEnabledCount}</strong></span>` : ""}
       ${(remoteCount > 0 || multiAcc) ? `<span class="summary-pill">独立节点 <strong>${remoteCount}/${enabled.length}</strong></span>` : ""}
     `;
 
@@ -1119,9 +1122,12 @@
 
     $("accountsGrid").innerHTML = accounts.map((acc) => {
       const snap = acc.snapshot;
+      const no5hPool = Boolean(acc.no_5h_pool);
       const g5Rem = snap?.gemini_5h_rem_effective ?? snap?.gemini_5h_rem;
       const gwRem = snap?.gemini_weekly_rem_effective ?? snap?.gemini_weekly_rem;
-      const g5Cd = snap ? fmtCountdown(snap.gemini_5h_reset, g5Rem) : { active: false, text: "暂无快照" };
+      const g5Cd = no5hPool
+        ? { active: false, text: "无 5h 池（可能已退回免费版）" }
+        : (snap ? fmtCountdown(snap.gemini_5h_reset, g5Rem) : { active: false, text: "暂无快照" });
       const gwCd = snap ? fmtCountdown(snap.gemini_weekly_reset, gwRem) : { active: false, text: "暂无快照" };
 
       const isLocal = Boolean(acc.is_local_active);
@@ -1130,7 +1136,7 @@
       const hasErr = acc.last_sync_status === "error" && acc.last_sync_error;
       const isTransientErr = hasErr && acc.sync_error_severity === "transient";
       const staggerHM = acc.stagger_wait_until ? fmtLocalHM(acc.stagger_wait_until) : "";
-      const needsCheckin = acc.enabled && snap && !g5Cd.active && !staggerHM;
+      const needsCheckin = acc.enabled && snap && !no5hPool && !g5Cd.active && !staggerHM;
 
       let dotClass = "dot-off";
       let statePill = `<span class="capsule capsule-muted">已停用</span>`;
@@ -1144,6 +1150,9 @@
         } else if (hasErr) {
           dotClass = "dot-err";
           statePill = `<span class="capsule capsule-red">同步异常</span>`;
+        } else if (no5hPool) {
+          dotClass = "dot-warn";
+          statePill = `<span class="capsule capsule-orange">无 5h 池 · 疑似掉 Pro</span>`;
         } else if (isLocal) {
           dotClass = g5Cd.active ? "dot-ok" : "dot-warn";
           statePill = `<span class="capsule capsule-blue">● 本机使用中</span>`;
@@ -1190,12 +1199,12 @@
             <span>窗口消耗 ${rangeCost} · ${rangeTurns} 轮</span>
           </div>
 
-          ${hasErr ? `<div class="acc-error-banner ${isTransientErr ? "is-warn" : ""}">${isTransientErr ? "暂时无法连接，下轮将自动重试：" : ""}${escapeHtml(maskEmailsInText(acc.last_sync_error))}</div>` : ""}
+          ${hasErr ? `<div class="acc-error-banner ${isTransientErr ? "is-warn" : ""}">${isTransientErr ? "暂时无法连接，下轮将自动重试：" : ""}${escapeHtml(maskEmailsInText(acc.last_sync_error))}</div>` : (no5hPool ? `<div class="acc-error-banner is-warn">未检测到 5h 额度池（可能已掉 Pro 订阅退回免费版），已自动屏蔽 5h 签到并不计入 Pro 池剩余汇总。</div>` : "")}
 
           <div class="acc-actions">
-            <label class="acc-switch-wrap ${!acc.enabled ? "is-disabled" : ""}">
-              <span class="ios-switch ios-switch-sm ${!acc.enabled ? "is-disabled" : ""}">
-                <input type="checkbox" class="acc-auto-toggle" data-id="${escapeHtml(acc.id)}" ${acc.checkin_enabled ? "checked" : ""} ${!acc.enabled ? "disabled" : ""} />
+            <label class="acc-switch-wrap ${!acc.enabled || no5hPool ? "is-disabled" : ""}">
+              <span class="ios-switch ios-switch-sm ${!acc.enabled || no5hPool ? "is-disabled" : ""}">
+                <input type="checkbox" class="acc-auto-toggle" data-id="${escapeHtml(acc.id)}" ${acc.checkin_enabled && !no5hPool ? "checked" : ""} ${!acc.enabled || no5hPool ? "disabled" : ""} />
                 <span class="ios-switch-track"></span>
               </span>
               <span>5h 自动签到</span>
@@ -1203,7 +1212,7 @@
             <div class="acc-btn-group">
               ${!isLocal ? `<button class="pill-btn pill-ghost pill-sm acc-set-local-btn" data-id="${escapeHtml(acc.id)}" title="标记此号为本机当前登录账号">标记本机在用</button>` : ""}
               <button class="pill-btn pill-secondary pill-sm acc-sync-btn" data-id="${escapeHtml(acc.id)}" ${!canOp ? "disabled" : ""} title="${canOp ? "立即同步此账号" : "未配置后台节点且非本机当前账号"}">同步</button>
-              <button class="pill-btn pill-primary pill-sm acc-checkin-btn" data-id="${escapeHtml(acc.id)}" ${!canOp ? "disabled" : ""} title="${canOp ? "立即用低耗模型触发 5h 重置周期" : "需切到本机或绑定 WSL/SSH 后台节点"}">立即签到</button>
+              <button class="pill-btn pill-primary pill-sm acc-checkin-btn" data-id="${escapeHtml(acc.id)}" ${!canOp || no5hPool ? "disabled" : ""} title="${no5hPool ? "当前账号无 5h 额度池，已禁止 5h 签到" : (canOp ? "立即用低耗模型触发 5h 重置周期" : "需切到本机或绑定 WSL/SSH 后台节点")}">立即签到</button>
               <button class="pill-btn pill-ghost pill-sm acc-edit-btn" data-id="${escapeHtml(acc.id)}">配置</button>
             </div>
           </div>

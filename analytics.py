@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from collectors import is_transient_sync_error
-from db import Database, is_cycle_active, is_reset_active, parse_iso, utc_now_iso
+from db import Database, is_cycle_active, is_no_5h_free_tier, is_reset_active, parse_iso, utc_now_iso
 from pricing import DEFAULT_PRICING_RULES, get_rate_for_timestamp
 from scheduler import circular_5h_distance_min, is_in_quiet_hours
 
@@ -465,6 +465,9 @@ def compute_dashboard_analytics(
             snap = latest_snaps.get(aid)
             if not snap:
                 continue
+            # Never let a downgraded Free-tier account (tiny weekly pool, no 5h bucket) skew Pro valuation
+            if len(target_ids) > 1 and is_no_5h_free_tier(snap):
+                continue
             # Weekly active cycle
             w_rem = snap.get(w_rem_col)
             w_rst = snap.get(w_rst_col)
@@ -713,12 +716,19 @@ def compute_dashboard_analytics(
 
     # ---- 4. Remaining Quota Across Selected Scope ----
     # Note: for cached accounts whose 5h/weekly reset_time has ALREADY passed, remaining has refreshed to 100%!
+    # When viewing the multi-account pool, exclude downgraded Free-tier accounts (no 5h bucket) so their
+    # small Free weekly pool doesn't inflate Pro pool remaining totals.
+    exclude_free_from_pool_sum = account_ids is None and any(
+        latest_snaps.get(aid) and not is_no_5h_free_tier(latest_snaps.get(aid)) for aid in scoped_ids
+    )
     scope_weekly_rem_sum = 0.0
     scope_h5_rem_sum = 0.0
     active_snap_accounts = 0
     for aid in scoped_ids:
         snap = latest_snaps.get(aid)
         if not snap:
+            continue
+        if exclude_free_from_pool_sum and is_no_5h_free_tier(snap):
             continue
         active_snap_accounts += 1
         if snap.get(w_rem_col) is not None:
@@ -982,10 +992,13 @@ def compute_dashboard_analytics(
             else:
                 effective_snap["gemini_weekly_rem_effective"] = effective_snap.get("gemini_weekly_rem")
 
+        no_5h_pool = is_no_5h_free_tier(snap)
         next_checkin_at = ""
         checkin_state = "unconfigured"
         if acc["enabled"] and snap:
-            if g5_active:
+            if no_5h_pool:
+                checkin_state = "no_5h_pool"
+            elif g5_active:
                 rst_dt = parse_iso(g5_rst)
                 if rst_dt:
                     next_checkin_at = (rst_dt + timedelta(seconds=checkin_delay)).strftime(
@@ -1036,6 +1049,7 @@ def compute_dashboard_analytics(
                 "can_operate_now": can_operate_now,
                 "gemini_5h_active": g5_active,
                 "gemini_weekly_active": gw_active,
+                "no_5h_pool": no_5h_pool,
                 "checkin_state": checkin_state,
                 "next_checkin_at": next_checkin_at,
                 "sync_error_severity": sync_error_severity,
@@ -1090,7 +1104,7 @@ def compute_dashboard_analytics(
     # ---- 8. Smart Next-Account Switch Recommender ----
     scored_candidates: list[dict[str, Any]] = []
     for acc in enriched_accounts:
-        if not acc["enabled"]:
+        if not acc["enabled"] or acc.get("no_5h_pool"):
             continue
         s = acc.get("snapshot")
         if not s:
@@ -1202,7 +1216,13 @@ def compute_dashboard_analytics(
     # Compute `stagger_wait_until` for dormant accounts whose auto check-in is currently deferred by stagger
     for acc in enriched_accounts:
         acc["stagger_wait_until"] = ""
-        if not (stagger_enabled and acc["enabled"] and acc["checkin_enabled"] and not acc["gemini_5h_active"]):
+        if not (
+            stagger_enabled
+            and acc["enabled"]
+            and acc["checkin_enabled"]
+            and not acc["gemini_5h_active"]
+            and not acc.get("no_5h_pool")
+        ):
             continue
         other_dts = [dt for oid, _, dt in stagger_active_times if oid != acc["id"]]
         if not other_dts:

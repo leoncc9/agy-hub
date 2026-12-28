@@ -8,20 +8,24 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from db import parse_iso, utc_now_iso
 from pricing import compute_turn_cost_usd
 from win_hidden_exec import run_on_hidden_desktop
 from wsl_proxy_bridge import (
     _resolve_wsl_exe,
+    detect_windows_system_proxy,
     get_wsl_proxy_url,
     invalidate_wsl_proxy_bridge,
     is_wsl_proxy_bridge_alive,
@@ -369,7 +373,15 @@ def _resolve_local_agy(agy_bin: str) -> str:
     return candidate
 
 
-def _build_remote_wrapper(transport: str, cfg: dict[str, Any], remote_bash_cmd: str) -> list[str]:
+def _build_remote_wrapper(
+    transport: str,
+    cfg: dict[str, Any],
+    remote_bash_cmd: str,
+    *,
+    ssh_endpoint_override: tuple[str, int] | None = None,
+    ssh_connect_timeout: int = 15,
+    ssh_connection_attempts: int = 2,
+) -> list[str]:
     """Wrap a bash command for WSL, SSH, or Docker execution."""
     if transport == "wsl":
         distro = (cfg.get("wsl_distro") or "").strip()
@@ -392,22 +404,27 @@ def _build_remote_wrapper(transport: str, cfg: dict[str, Any], remote_bash_cmd: 
         known_hosts = (cfg.get("ssh_known_hosts") or "").strip()
         run_as = (cfg.get("ssh_run_as") or "").strip()
         remote_home = (cfg.get("remote_home") or "").strip()
-        target = f"{user}@{host}" if user else host
+        connect_host = ssh_endpoint_override[0] if ssh_endpoint_override else host
+        connect_port = str(ssh_endpoint_override[1]) if ssh_endpoint_override else port
+        target = f"{user}@{connect_host}" if user else connect_host
         cmd = [
             "ssh",
             "-o",
             "BatchMode=yes",
             "-o",
-            "ConnectTimeout=15",
+            f"ConnectTimeout={max(3, int(ssh_connect_timeout))}",
             "-o",
-            "ConnectionAttempts=2",
+            f"ConnectionAttempts={max(1, int(ssh_connection_attempts))}",
             "-o",
             "ServerAliveInterval=10",
             "-o",
             "ServerAliveCountMax=3",
             "-p",
-            port,
+            connect_port,
         ]
+        if ssh_endpoint_override:
+            host_key_alias = host if str(port) == "22" else f"[{host}]:{port}"
+            cmd += ["-o", f"HostKeyAlias={host_key_alias}"]
         if known_hosts:
             kh_path = os.path.expanduser(known_hosts)
             kh_opt = f'UserKnownHostsFile="{kh_path}"' if " " in kh_path else f"UserKnownHostsFile={kh_path}"
@@ -484,17 +501,20 @@ _TRANSIENT_NET_MARKERS = (
     ": eof",
     "unexpected eof",
     "connection reset by peer",
+    "software caused connection abort",
     "broken pipe",
     "tls handshake timeout",
     "i/o timeout",
     "temporary failure in name resolution",
     "connection timed out",
     "operation timed out",
+    "timed out",
     "ssh_dispatch_run_fatal",
     "kex_exchange_identification",
     "connection closed by",
     "client_loop: send disconnect",
     "network is unreachable",
+    "network is down",
     "host is unreachable",
     "502 bad gateway",
     "503 service unavailable",
@@ -635,6 +655,213 @@ def _linux_agy_prefix(agy_bin: str) -> str:
     return f'{env_guard} PATH="$HOME/.local/bin:$HOME/.agy/bin:/usr/local/bin:/usr/bin:/bin"; {shlex.quote(b)}'
 
 
+def _connect_via_proxy(
+    target_host: str,
+    target_port: int,
+    proxy_scheme: str,
+    proxy_host: str,
+    proxy_port: int,
+    timeout: float = 12.0,
+) -> socket.socket:
+    """Open a TCP tunnel to (target_host, target_port) through an HTTP CONNECT or SOCKS5 proxy."""
+    sock = socket.create_connection((proxy_host, int(proxy_port)), timeout=timeout)
+    try:
+        sock.settimeout(timeout)
+        if proxy_scheme in ("socks5h", "socks5"):
+            sock.sendall(b"\x05\x01\x00")
+            resp = sock.recv(2)
+            if len(resp) < 2 or resp[0] != 5 or resp[1] != 0:
+                raise OSError(f"SOCKS5 handshake rejected: {resp!r}")
+            host_bytes = target_host.encode("idna")
+            if len(host_bytes) > 255:
+                raise ValueError("Target hostname too long for SOCKS5")
+            req = b"\x05\x01\x00\x03" + bytes([len(host_bytes)]) + host_bytes + int(target_port).to_bytes(2, "big")
+            sock.sendall(req)
+            hdr = sock.recv(4)
+            if len(hdr) < 4 or hdr[0] != 5 or hdr[1] != 0:
+                raise OSError(f"SOCKS5 CONNECT failed: {hdr!r}")
+            atyp = hdr[3]
+            if atyp == 1:
+                sock.recv(6)
+            elif atyp == 3:
+                ln = sock.recv(1)
+                if ln:
+                    sock.recv(ln[0] + 2)
+            elif atyp == 4:
+                sock.recv(18)
+        else:
+            host_hdr = f"[{target_host}]:{int(target_port)}" if ":" in target_host else f"{target_host}:{int(target_port)}"
+            req = f"CONNECT {host_hdr} HTTP/1.1\r\nHost: {host_hdr}\r\nProxy-Connection: Keep-Alive\r\n\r\n".encode("ascii")
+            sock.sendall(req)
+            buf = bytearray()
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise OSError("Proxy closed before CONNECT response")
+                buf.extend(chunk)
+                if len(buf) > 16384:
+                    raise OSError("Proxy CONNECT header too large")
+            status_line = buf.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+            if " 200" not in status_line:
+                raise OSError(f"Proxy CONNECT failed: {status_line}")
+        sock.settimeout(None)
+        return sock
+    except Exception:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+
+
+@contextmanager
+def _open_ssh_proxy_tunnel(
+    target_host: str,
+    target_port: int,
+    proxy_scheme: str,
+    proxy_host: str,
+    proxy_port: int,
+) -> Iterator[int]:
+    """In-process loopback TCP tunnel for OpenSSH -> Windows System Proxy (zero ProxyCommand / zero console flash)."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    srv.settimeout(0.5)
+    local_port = int(srv.getsockname()[1])
+    stop_ev = threading.Event()
+    active_socks: list[socket.socket] = []
+    socks_lock = threading.Lock()
+
+    def _pump(src: socket.socket, dst: socket.socket) -> None:
+        try:
+            while not stop_ev.is_set():
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def _handle_client(client: socket.socket) -> None:
+        upstream: socket.socket | None = None
+        try:
+            upstream = _connect_via_proxy(target_host, target_port, proxy_scheme, proxy_host, proxy_port)
+            with socks_lock:
+                active_socks.extend([client, upstream])
+            t1 = threading.Thread(target=_pump, args=(client, upstream), daemon=True)
+            t2 = threading.Thread(target=_pump, args=(upstream, client), daemon=True)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+        except OSError:
+            pass
+        finally:
+            for s in (client, upstream):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+
+    def _accept_loop() -> None:
+        while not stop_ev.is_set():
+            try:
+                c, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=_handle_client, args=(c,), daemon=True).start()
+
+    t_acc = threading.Thread(target=_accept_loop, name="agy-ssh-proxy-tunnel", daemon=True)
+    t_acc.start()
+    try:
+        yield local_port
+    finally:
+        stop_ev.set()
+        try:
+            srv.close()
+        except OSError:
+            pass
+        with socks_lock:
+            for s in active_socks:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            active_socks.clear()
+
+
+def _detect_ssh_fallback_proxy(cfg: dict[str, Any]) -> tuple[str, str, int] | None:
+    if sys.platform != "win32":
+        return None
+    if cfg.get("disable_proxy_fallback") or os.environ.get("AGY_HUB_DISABLE_SSH_PROXY_FALLBACK") == "1":
+        return None
+    detected = detect_windows_system_proxy(check_reachable=True)
+    if detected and detected[0] in ("http", "socks5h", "socks5"):
+        return detected
+    return None
+
+
+def _run_ssh_command(
+    cfg: dict[str, Any],
+    remote_cmd: str,
+    timeout: int,
+    *,
+    retry_transient_any_rc: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Run an SSH command directly first; on transient timeout/drop, auto-fallback through Windows System Proxy."""
+    fallback_proxy = _detect_ssh_fallback_proxy(cfg)
+    # When a local system proxy fallback is ready, fail direct port 22 faster (10s x 1) so fallback heals quickly.
+    cmd = _build_remote_wrapper(
+        "ssh",
+        cfg,
+        remote_cmd,
+        ssh_connect_timeout=10 if fallback_proxy else 15,
+        ssh_connection_attempts=1 if fallback_proxy else 2,
+    )
+    proc = _run_subprocess(cmd, timeout=timeout)
+    if proc.returncode == 0:
+        return proc
+
+    err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+    can_retry = (
+        _is_transient_network_error(err)
+        if retry_transient_any_rc
+        else (proc.returncode == 255 and _is_transient_network_error(err))
+    )
+    if not can_retry:
+        return proc
+
+    if fallback_proxy:
+        scheme, p_host, p_port = fallback_proxy
+        ssh_host = (cfg.get("ssh_host") or "").strip()
+        ssh_port = int(cfg.get("ssh_port") or 22)
+        try:
+            with _open_ssh_proxy_tunnel(ssh_host, ssh_port, scheme, p_host, p_port) as local_port:
+                proxy_cmd = _build_remote_wrapper(
+                    "ssh",
+                    cfg,
+                    remote_cmd,
+                    ssh_endpoint_override=("127.0.0.1", local_port),
+                    ssh_connect_timeout=15,
+                    ssh_connection_attempts=1,
+                )
+                return _run_subprocess(proxy_cmd, timeout=timeout)
+        except OSError:
+            pass
+
+    time.sleep(1.5)
+    return _run_subprocess(cmd, timeout=timeout)
+
+
 def _run_remote_agy(
     transport: str,
     cfg: dict[str, Any],
@@ -644,7 +871,11 @@ def _run_remote_agy(
     *,
     retry_transient_any_rc: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    """Execute a remote `agy` CLI command with WSL proxy-bridge recovery and safe transient retry."""
+    """Execute a remote `agy` CLI command with WSL/SSH proxy recovery and safe transient retry."""
+    if transport == "ssh":
+        remote_cmd = f"{_linux_agy_prefix(agy_bin)} {agy_args}"
+        return _run_ssh_command(cfg, remote_cmd, timeout=timeout, retry_transient_any_rc=retry_transient_any_rc)
+
     proxy_prefix = _wsl_proxy_env_prefix(cfg) if transport == "wsl" else ""
     remote_cmd = f"{proxy_prefix}{_linux_agy_prefix(agy_bin)} {agy_args}"
     cmd = _build_remote_wrapper(transport, cfg, remote_cmd)
@@ -665,13 +896,7 @@ def _run_remote_agy(
         cmd = _build_remote_wrapper(transport, cfg, remote_cmd)
         return _run_subprocess(cmd, timeout=timeout)
 
-    should_retry = (
-        _is_transient_network_error(err)
-        if retry_transient_any_rc
-        else (transport == "ssh" and proc.returncode == 255 and _is_transient_network_error(err))
-    )
-    if should_retry:
-        # For check-ins, OpenSSH exit code 255 guarantees transport failed before remote agy ran
+    if retry_transient_any_rc and _is_transient_network_error(err):
         time.sleep(1.5)
         return _run_subprocess(cmd, timeout=timeout)
     return proc
@@ -749,9 +974,12 @@ def fetch_account_transcripts(
         f"python3 -c {shlex.quote(REMOTE_TRANSCRIPT_SCANNER_PY)} "
         f"{shlex.quote(brain_dir)} {shlex.quote(since_ts)}"
     )
-    cmd = _build_remote_wrapper(transport, cfg, remote_cmd)
     try:
-        proc = _run_subprocess(cmd, timeout=timeout)
+        if transport == "ssh":
+            proc = _run_ssh_command(cfg, remote_cmd, timeout=timeout, retry_transient_any_rc=True)
+        else:
+            cmd = _build_remote_wrapper(transport, cfg, remote_cmd)
+            proc = _run_subprocess(cmd, timeout=timeout)
     except (TimeoutError, subprocess.TimeoutExpired, OSError):
         return []
     if proc.returncode != 0:
